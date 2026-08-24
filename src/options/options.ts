@@ -379,10 +379,13 @@ function buildResumeObject(): ResumeData {
       city: getVal('city'),
       state: getVal('state'),
       country: getVal('country') || 'United States',
+      addressLine1: getVal('addressLine1'),
+      zipCode: getVal('zipCode'),
     },
     willingToRelocate: (document.querySelector('input[name="willingToRelocate"]:checked') as HTMLInputElement)?.value === 'yes',
     ableToCommute: (document.querySelector('input[name="ableToCommute"]:checked') as HTMLInputElement)?.value === 'yes',
     currentlyEmployed: (document.querySelector('input[name="currentlyEmployed"]:checked') as HTMLInputElement)?.value === 'yes',
+    phoneDeviceType: (getVal('phoneDeviceType') as '' | 'mobile' | 'landline') || '',
   };
   if (hasPreferred) {
     personal.preferredName = getVal('preferredName');
@@ -500,6 +503,9 @@ function populateForm(data: ResumeData) {
   setVal('city', data.personal.location.city);
   setVal('state', data.personal.location.state);
   setVal('country', data.personal.location.country || 'United States');
+  setVal('addressLine1', data.personal.location.addressLine1 || '');
+  setVal('zipCode', data.personal.location.zipCode || '');
+  setVal('phoneDeviceType', data.personal.phoneDeviceType || '');
 
   if (data.personal.preferredName) {
     (document.getElementById('hasPreferredName') as HTMLInputElement).checked = true;
@@ -1009,6 +1015,78 @@ document.getElementById('qaDiscardBtn')?.addEventListener('click', () => {
   document.getElementById('qaPreviewPanel')!.style.display = 'none';
 });
 
+// ── Export / Import ───────────────────────────────────────────────────────────
+
+document.getElementById('qaExportBtn')?.addEventListener('click', async () => {
+  const bank = await loadQABank();
+  if (!bank.length) { showStatus('qaBankIOStatus', 'No Q&A pairs to download.', 'error'); return; }
+  downloadFile(JSON.stringify(bank, null, 2), 'qa_bank.json', 'application/json');
+  showStatus('qaBankIOStatus', `Downloaded ${bank.length} pair${bank.length !== 1 ? 's' : ''}.`, 'success');
+});
+
+document.getElementById('goToDataTabLink')?.addEventListener('click', () => {
+  (document.querySelector('.nav-item[data-section="data"]') as HTMLButtonElement | null)?.click();
+});
+
+document.getElementById('qaImportBtn')?.addEventListener('click', () => {
+  (document.getElementById('qaImportInput') as HTMLInputElement).click();
+});
+
+function normalizeQuestion(q: string): string {
+  return q.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+document.getElementById('qaImportInput')?.addEventListener('change', async (e) => {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = ''; // allow re-selecting the same file later
+
+  if (!file) return;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await file.text());
+  } catch {
+    showStatus('qaBankIOStatus', 'That file is not valid JSON.', 'error');
+    return;
+  }
+
+  if (!Array.isArray(parsed)) {
+    showStatus('qaBankIOStatus', 'Expected a JSON array of {question, answer} pairs.', 'error');
+    return;
+  }
+
+  const valid = (parsed as any[]).filter((item): item is { question: string; answer: string } =>
+    !!item && typeof item.question === 'string' && typeof item.answer === 'string' &&
+    !!item.question.trim() && !!item.answer.trim()
+  );
+
+  if (!valid.length) {
+    showStatus('qaBankIOStatus', 'No valid Q&A pairs found in that file.', 'error');
+    return;
+  }
+
+  const existingBank = await loadQABank();
+  const pairs: ParsedPair[] = valid.map(item => {
+    const match = existingBank.find(entry => normalizeQuestion(entry.question) === normalizeQuestion(item.question));
+    return {
+      question: item.question.trim(),
+      answer: item.answer.trim(),
+      similarToId: match?.id ?? null,
+      similarToQuestion: match?.question ?? null,
+    };
+  });
+
+  // Switch to the Q&A Bank tab so the review preview panel is visible
+  (document.querySelector('.nav-item[data-section="questions"]') as HTMLButtonElement | null)?.click();
+
+  renderPreviewPanel(pairs);
+  document.getElementById('qaPreviewPanel')!.style.display = '';
+
+  const skipped = parsed.length - valid.length;
+  showStatus('qaParseStatus', `Imported ${pairs.length} pair${pairs.length !== 1 ? 's' : ''} for review${skipped ? ` (${skipped} skipped — missing question/answer)` : ''}.`, 'success');
+});
+
 // ─── Utilities ────────────────────────────────────────────────────────────────
 
 function showStatus(elementId: string, message: string, type: 'success' | 'error') {
@@ -1197,6 +1275,182 @@ document.getElementById('downloadLogsTxtBtn')?.addEventListener('click', async (
   downloadFile(logsToText(logs), 'form_logs.txt', 'text/plain');
 });
 
+// ─── Full Backup — Export / Import ────────────────────────────────────────────
+
+interface BackupBundle {
+  version: 1;
+  exportedAt: string;
+  resume?: ResumeData | null;
+  resumePdf?: { name: string; base64: string; storedAt: number } | null;
+  qaBank?: QABankEntry[];
+  preferences?: Preferences | null;
+  theme?: string;
+  smsConsentPref?: string;
+  formLogs?: any[];
+  apiKey?: string | null;
+}
+
+document.getElementById('exportAllBtn')?.addEventListener('click', async () => {
+  const checked = (id: string) => (document.getElementById(id) as HTMLInputElement).checked;
+
+  const stored = await chrome.storage.local.get([
+    'resume', PDF_STORE_KEY, QA_BANK_KEY, 'preferences', 'jae_theme', 'jae_sms_consent_pref', 'formLogs', 'apiKey',
+  ]);
+
+  const bundle: BackupBundle = { version: 1, exportedAt: new Date().toISOString() };
+  let sections = 0;
+
+  if (checked('exp_resume') && stored.resume) { bundle.resume = stored.resume; sections++; }
+  if (checked('exp_pdf') && stored[PDF_STORE_KEY]) { bundle.resumePdf = stored[PDF_STORE_KEY]; sections++; }
+  if (checked('exp_qa') && (stored[QA_BANK_KEY] || []).length) { bundle.qaBank = stored[QA_BANK_KEY]; sections++; }
+  if (checked('exp_prefs')) {
+    bundle.preferences = stored.preferences ?? null;
+    bundle.theme = stored.jae_theme ?? 'light';
+    bundle.smsConsentPref = stored.jae_sms_consent_pref ?? 'no';
+    sections++;
+  }
+  if (checked('exp_logs') && (stored.formLogs || []).length) { bundle.formLogs = stored.formLogs; sections++; }
+  if (checked('exp_apikey') && stored.apiKey) { bundle.apiKey = stored.apiKey; sections++; }
+
+  if (!sections) {
+    showStatus('exportStatus', 'Select at least one section with data to export.', 'error');
+    return;
+  }
+
+  const dateStr = new Date().toISOString().slice(0, 10);
+  downloadFile(JSON.stringify(bundle, null, 2), `job_assistant_backup_${dateStr}.json`, 'application/json');
+  showStatus('exportStatus', 'Backup downloaded.', 'success');
+});
+
+let pendingImportBundle: BackupBundle | null = null;
+
+function importSummaryRow(id: string, label: string, present: boolean, sensitive = false): string {
+  return `
+    <div class="checkbox-row">
+      <input type="checkbox" id="${id}" ${present ? 'checked' : 'disabled'}>
+      <label for="${id}">${label}${!present ? ' <span style="color:var(--muted);">(not in file)</span>' : ''}${sensitive && present ? ' <span style="color:var(--danger);font-size:11px;">— sensitive</span>' : ''}</label>
+    </div>`;
+}
+
+function renderImportSummary(b: BackupBundle): void {
+  const list = document.getElementById('importSummaryList')!;
+  const rows: string[] = [];
+
+  const name = [b.resume?.personal?.firstName, b.resume?.personal?.lastName].filter(Boolean).join(' ');
+  rows.push(importSummaryRow('imp_resume', `Resume &amp; profile details${name ? ` — ${escapeHTML(name)}` : ''}`, !!b.resume));
+  rows.push(importSummaryRow('imp_pdf', `Stored resume PDF${b.resumePdf ? ` — ${escapeHTML(b.resumePdf.name)}` : ''}`, !!b.resumePdf));
+  const plural = (n: number) => `${n} ${n === 1 ? 'entry' : 'entries'}`;
+  rows.push(importSummaryRow('imp_qa', `Q&amp;A Bank${Array.isArray(b.qaBank) ? ` — ${plural(b.qaBank.length)}` : ''}`, Array.isArray(b.qaBank) && b.qaBank.length > 0));
+  rows.push(importSummaryRow('imp_prefs', 'Preferences (cover letter tone, theme, SMS consent)', !!(b.preferences || b.theme || b.smsConsentPref)));
+  rows.push(importSummaryRow('imp_logs', `Form fill logs${Array.isArray(b.formLogs) ? ` — ${plural(b.formLogs.length)}` : ''}`, Array.isArray(b.formLogs) && b.formLogs.length > 0));
+  rows.push(importSummaryRow('imp_apikey', 'Claude API key', !!b.apiKey, true));
+
+  list.innerHTML = rows.join('');
+}
+
+document.getElementById('importFileInput')?.addEventListener('change', async (e) => {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+
+  document.getElementById('importFileName')!.textContent = file.name;
+  document.getElementById('importPreview')!.style.display = 'none';
+  pendingImportBundle = null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await file.text());
+  } catch {
+    showStatus('importStatus', 'That file is not valid JSON.', 'error');
+    return;
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    showStatus('importStatus', 'Not a recognized backup file — expected the JSON object produced by "Export backup".', 'error');
+    return;
+  }
+
+  pendingImportBundle = parsed as BackupBundle;
+  renderImportSummary(pendingImportBundle);
+  document.getElementById('importPreview')!.style.display = '';
+});
+
+document.getElementById('importConfirmBtn')?.addEventListener('click', async () => {
+  const b = pendingImportBundle;
+  if (!b) return;
+
+  const overwrite = (document.querySelector('input[name="importMode"]:checked') as HTMLInputElement)?.value !== 'keep';
+  const wants = (id: string) => {
+    const el = document.getElementById(id) as HTMLInputElement | null;
+    return !!el && !el.disabled && el.checked;
+  };
+
+  const existing = await chrome.storage.local.get([
+    'resume', PDF_STORE_KEY, 'preferences', 'jae_theme', 'jae_sms_consent_pref', 'formLogs', 'apiKey',
+  ]);
+
+  const toSet: Record<string, any> = {};
+  const summary: string[] = [];
+
+  if (wants('imp_resume') && b.resume) {
+    if (overwrite || !existing.resume) { toSet.resume = b.resume; summary.push('resume'); }
+  }
+  if (wants('imp_pdf') && b.resumePdf) {
+    if (overwrite || !existing[PDF_STORE_KEY]) { toSet[PDF_STORE_KEY] = b.resumePdf; summary.push('resume PDF'); }
+  }
+  if (wants('imp_prefs')) {
+    let touched = false;
+    if (b.preferences && (overwrite || !existing.preferences)) { toSet.preferences = b.preferences; touched = true; }
+    if (b.theme && (overwrite || !existing.jae_theme)) { toSet.jae_theme = b.theme; touched = true; }
+    if (b.smsConsentPref && (overwrite || !existing.jae_sms_consent_pref)) { toSet.jae_sms_consent_pref = b.smsConsentPref; touched = true; }
+    if (touched) summary.push('preferences');
+  }
+  if (wants('imp_logs') && Array.isArray(b.formLogs) && b.formLogs.length) {
+    toSet.formLogs = overwrite ? b.formLogs : [...(existing.formLogs || []), ...b.formLogs];
+    summary.push('form logs');
+  }
+  if (wants('imp_apikey') && b.apiKey) {
+    if (overwrite || !existing.apiKey) { toSet.apiKey = b.apiKey; summary.push('API key'); }
+  }
+
+  // Q&A Bank always merges by normalized question text; overwrite/keep only decides matches
+  if (wants('imp_qa') && Array.isArray(b.qaBank) && b.qaBank.length) {
+    const bank = await loadQABank();
+    let added = 0, replaced = 0, skipped = 0;
+
+    b.qaBank.forEach(item => {
+      if (!item?.question?.trim() || !item?.answer?.trim()) return;
+      const idx = bank.findIndex(entry => normalizeQuestion(entry.question) === normalizeQuestion(item.question));
+      if (idx >= 0) {
+        if (overwrite) { bank[idx] = { ...bank[idx], question: item.question.trim(), answer: item.answer.trim() }; replaced++; }
+        else skipped++;
+      } else {
+        const idTaken = !item.id || bank.some(entry => entry.id === item.id);
+        bank.push({ id: idTaken ? genQAId() : item.id, question: item.question.trim(), answer: item.answer.trim(), addedAt: item.addedAt || Date.now() });
+        added++;
+      }
+    });
+
+    await saveQABankToStorage(bank);
+    summary.push(`Q&A bank (${added} added, ${replaced} replaced, ${skipped} skipped)`);
+  }
+
+  if (Object.keys(toSet).length) {
+    await new Promise<void>(resolve => chrome.storage.local.set(toSet, resolve));
+  }
+
+  if (!summary.length) {
+    showStatus('importStatus', 'Nothing selected to import.', 'error');
+    return;
+  }
+
+  showStatus('importStatus', `Imported: ${summary.join(', ')}. Reloading…`, 'success');
+  document.getElementById('importPreview')!.style.display = 'none';
+  pendingImportBundle = null;
+  setTimeout(() => window.location.reload(), 1200);
+});
+
 document.getElementById('clearLogsBtn')?.addEventListener('click', async () => {
   if (!confirm('Clear all form logs? This cannot be undone.')) return;
   await chrome.storage.local.remove(['formLogs']);
@@ -1364,6 +1618,21 @@ window.addEventListener('load', () => {
     chrome.storage.local.set({ jae_theme: next });
     const btn = document.getElementById('themeToggleBtn') as HTMLButtonElement;
     btn.textContent = next === 'dark' ? 'Dark mode' : 'Light mode';
+  });
+
+  // SMS consent preference toggle
+  chrome.storage.local.get(['jae_sms_consent_pref'], (res: any) => {
+    const pref = res.jae_sms_consent_pref === 'yes' ? 'yes' : 'no';
+    const btn = document.getElementById('smsConsentToggleBtn') as HTMLButtonElement | null;
+    if (btn) btn.textContent = pref === 'yes' ? 'Yes' : 'No';
+  });
+
+  document.getElementById('smsConsentToggleBtn')?.addEventListener('click', () => {
+    const btn = document.getElementById('smsConsentToggleBtn') as HTMLButtonElement;
+    const current = btn.textContent?.trim() === 'Yes' ? 'yes' : 'no';
+    const next = current === 'yes' ? 'no' : 'yes';
+    chrome.storage.local.set({ jae_sms_consent_pref: next });
+    btn.textContent = next === 'yes' ? 'Yes' : 'No';
   });
 
   initNavSwitcher();

@@ -431,7 +431,7 @@
     .qa-bank-item .qa-edit-form { display: none; }
     .qa-bank-item.editing .qa-edit-form { display: block; }
     .qa-bank-empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
-    #qaPreviewPanel { display: none; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+    #qaPreviewPanel { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
     #qaBankSection { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); }
     #qaBankHeader { font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 10px; }
 
@@ -456,6 +456,7 @@
     <button class="nav-item" data-section="api-key">API Key</button>
     <button class="nav-item" data-section="preferences">Preferences</button>
     <button class="nav-item" data-section="questions">Q&amp;A Bank</button>
+    <button class="nav-item" data-section="data">Import / Export</button>
     <button class="nav-item" data-section="form-logs">Form Logs</button>
   </nav>
 
@@ -552,6 +553,25 @@
             <label for="phone">Phone *</label>
             <input type="text" id="phone" placeholder="+1 555-000-0000">
             <span class="field-error" id="err-phone">Phone is required.</span>
+          </div>
+          <div class="form-group">
+            <label for="phoneDeviceType">Phone Type</label>
+            <select id="phoneDeviceType">
+              <option value="">Not specified</option>
+              <option value="mobile">Mobile</option>
+              <option value="landline">Landline</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group" style="flex:2;">
+            <label for="addressLine1">Street Address</label>
+            <input type="text" id="addressLine1" placeholder="123 Main St, Apt 4B">
+          </div>
+          <div class="form-group">
+            <label for="zipCode">Postal / Zip Code</label>
+            <input type="text" id="zipCode" placeholder="78701">
           </div>
         </div>
 
@@ -878,6 +898,17 @@
           </div>
         </div>
 
+        <div style="margin-bottom:20px;padding-bottom:18px;border-bottom:1px solid var(--border);">
+          <div style="font-size:13px;font-weight:600;color:var(--text);margin-bottom:8px;">Communication</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <div>
+              <div style="font-size:13px;color:var(--text);">Text message consent</div>
+              <div style="font-size:12px;color:var(--muted);margin-top:2px;">Default answer for "consent to receive text messages" style questions on application forms. Updates automatically if you answer one manually.</div>
+            </div>
+            <button id="smsConsentToggleBtn" style="all:unset;cursor:pointer;padding:7px 14px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--subtle);color:var(--text);font-size:12.5px;font-weight:500;font-family:inherit;transition:background 0.15s,border-color 0.15s;flex-shrink:0;">No</button>
+          </div>
+        </div>
+
         <label for="coverLetterStyle">Cover Letter Tone</label>
         <select id="coverLetterStyle" style="width:100%;padding:8px 10px;background:var(--subtle);border:1px solid var(--border);border-radius:var(--radius-sm);color:var(--text);font-size:13px;font-family:inherit;margin-bottom:14px;">
           <option value="professional">Professional &amp; Formal</option>
@@ -909,7 +940,7 @@
         <div id="qaParseStatus" class="status"></div>
 
         <!-- Preview panel -->
-        <div id="qaPreviewPanel">
+        <div id="qaPreviewPanel" style="display:none;">
           <div id="qaPreviewHeader" style="font-size:13px;color:var(--muted);margin-bottom:10px;"></div>
           <div id="qaPreviewPairs"></div>
           <div style="display:flex;gap:10px;margin-top:4px;">
@@ -920,9 +951,78 @@
 
         <!-- Saved bank list -->
         <div id="qaBankSection">
-          <div id="qaBankHeader">Saved Q&amp;A Bank</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
+            <div id="qaBankHeader" style="margin-bottom:0;">Saved Q&amp;A Bank</div>
+            <span style="font-size:11.5px;color:var(--muted);">Export / import this bank (or everything else) from
+              <button type="button" id="goToDataTabLink" style="all:unset;cursor:pointer;color:var(--accent);text-decoration:underline;font-size:11.5px;">Import / Export</button>
+            </span>
+          </div>
           <div id="qaBankList"></div>
         </div>
+      </div>
+    </div>
+
+    <!-- ===== IMPORT / EXPORT SECTION ===== -->
+    <div class="settings-section" id="section-data">
+      <h1 class="page-title">Import / Export</h1>
+
+      <!-- Full backup: export -->
+      <div class="card">
+        <div class="card-title" style="margin-bottom:6px;">Export Backup</div>
+        <div class="card-desc" style="margin-bottom:16px;">Bundle your data into one file to move to another device or browser profile, or keep as a backup. Choose what to include.</div>
+
+        <div class="checkbox-row"><input type="checkbox" id="exp_resume" checked><label for="exp_resume">Resume &amp; profile details <span style="color:var(--muted);">(personal info, work history, education, skills, projects, compliance/EEO answers)</span></label></div>
+        <div class="checkbox-row"><input type="checkbox" id="exp_pdf" checked><label for="exp_pdf">Stored resume PDF <span style="color:var(--muted);">(auto-attached to file-upload fields)</span></label></div>
+        <div class="checkbox-row"><input type="checkbox" id="exp_qa" checked><label for="exp_qa">Personal Q&amp;A Bank</label></div>
+        <div class="checkbox-row"><input type="checkbox" id="exp_prefs" checked><label for="exp_prefs">Preferences <span style="color:var(--muted);">(cover letter tone, theme, SMS consent)</span></label></div>
+        <div class="checkbox-row"><input type="checkbox" id="exp_logs"><label for="exp_logs">Form fill logs <span style="color:var(--muted);">(history of past applications)</span></label></div>
+        <div class="checkbox-row"><input type="checkbox" id="exp_apikey"><label for="exp_apikey">Claude API key <span style="color:var(--danger);">— sensitive, only include if you trust where this file is going</span></label></div>
+
+        <button class="btn-primary" id="exportAllBtn" style="margin-top:6px;">Export backup (.json)</button>
+        <div id="exportStatus" class="status"></div>
+      </div>
+
+      <!-- Full backup: import -->
+      <div class="card">
+        <div class="card-title" style="margin-bottom:6px;">Restore from Backup</div>
+        <div class="card-desc" style="margin-bottom:16px;">Import a backup file exported from this extension.</div>
+
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <label class="btn-secondary" style="cursor:pointer; margin:0; padding:7px 14px;">
+            Choose backup file
+            <input type="file" id="importFileInput" accept="application/json,.json" style="display:none;">
+          </label>
+          <span id="importFileName" style="color:var(--muted); font-size:13px;">No file chosen</span>
+        </div>
+
+        <div id="importPreview" style="display:none; margin-top:18px;">
+          <div class="section-title">Found in this file</div>
+          <div id="importSummaryList"></div>
+
+          <hr class="section-divider">
+
+          <div class="section-title">If a section already has data locally</div>
+          <div class="radio-group">
+            <label class="radio-label"><input type="radio" name="importMode" value="overwrite" checked> Overwrite existing data</label>
+            <label class="radio-label"><input type="radio" name="importMode" value="keep"> Keep existing (skip)</label>
+          </div>
+          <div class="help-text">The Q&amp;A Bank always merges by question — this only controls whether a matching question gets replaced or left as-is. New questions are always added.</div>
+
+          <button class="btn-primary" id="importConfirmBtn" style="margin-top:8px;">Import selected data</button>
+        </div>
+        <div id="importStatus" class="status"></div>
+      </div>
+
+      <!-- Q&A bank quick export/import -->
+      <div class="card">
+        <div class="card-title" style="margin-bottom:6px;">Q&amp;A Bank Only</div>
+        <div class="card-desc" style="margin-bottom:14px;">Quick export/import of just your Q&amp;A pairs as a plain JSON list. Importing takes you to the Q&amp;A Bank tab to review possible duplicates before saving.</div>
+        <div style="display:flex; gap:8px;">
+          <button class="btn-secondary" id="qaExportBtn">Download Q&amp;A Bank</button>
+          <button class="btn-secondary" id="qaImportBtn">Import Q&amp;A Bank</button>
+          <input type="file" id="qaImportInput" accept="application/json,.json" style="display:none;">
+        </div>
+        <div id="qaBankIOStatus" class="status"></div>
       </div>
     </div>
 

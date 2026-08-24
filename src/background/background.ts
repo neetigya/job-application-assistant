@@ -218,6 +218,62 @@ Reply with only the answer text.` + HUMAN_RULES;
   }
 }
 
+// Resolve a job-specific Yes/No question (e.g. "comfortable with 3 days in office?")
+// that doesn't match any known-field pattern. Uses Haiku, not Sonnet — this is a
+// binary classification, not prose generation, so it belongs with the other
+// parsing/analysis calls rather than the answer-generation model.
+async function generateYesNoAnswer(
+  fieldLabel: string,
+  resumeContent: string,
+  jobDescription: string,
+  companyName: string
+): Promise<{ answer: 'yes' | 'no' | null; confidence: number }> {
+  const apiKey = await getApiKey();
+  if (!apiKey) return { answer: null, confidence: 0 };
+
+  const prompt = `You are helping a job applicant answer a Yes/No application question. Decide the single best answer from their background below.
+
+Question:
+"${fieldLabel}"
+
+CANDIDATE BACKGROUND:
+${resumeContent}
+
+JOB DESCRIPTION:
+${jobDescription || '(not provided)'}
+
+Company: ${companyName || '(unknown)'}
+
+Reply with exactly one word: "Yes" or "No". If the answer genuinely cannot be determined from the information given, reply "Unsure".`;
+
+  try {
+    const response = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true',
+      },
+      body: JSON.stringify({
+        model: CLAUDE_MODEL,
+        max_tokens: 5,
+        messages: [{ role: 'user', content: prompt }],
+      }),
+    });
+
+    if (!response.ok) return { answer: null, confidence: 0 };
+
+    const data = await response.json();
+    const raw = (data.content[0]?.text || '').trim().toLowerCase();
+    const answer: 'yes' | 'no' | null = raw.startsWith('yes') ? 'yes' : raw.startsWith('no') ? 'no' : null;
+    return { answer, confidence: answer ? 70 : 0 };
+  } catch (error) {
+    logger.error('generateYesNo error:', error);
+    return { answer: null, confidence: 0 };
+  }
+}
+
 async function generateCoverLetter(
   resumeContent: string,
   jobDescription: string,
@@ -547,6 +603,16 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     generateAnswerForQuestion(
       request.fieldLabel,
       request.fieldHint || '',
+      request.resumeContent || '',
+      request.jobDescription || '',
+      request.companyName || ''
+    ).then((result) => sendResponse(result));
+    return true; // Keep channel open for async response
+  }
+
+  if (request.action === 'generateYesNo') {
+    generateYesNoAnswer(
+      request.fieldLabel || '',
       request.resumeContent || '',
       request.jobDescription || '',
       request.companyName || ''

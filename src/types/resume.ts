@@ -88,6 +88,8 @@ export interface PersonalInfo {
     city: string;
     state: string;
     country: string;
+    addressLine1?: string;
+    zipCode?: string;
   };
   preferredName?: string;
   willingToRelocate: boolean;
@@ -95,6 +97,7 @@ export interface PersonalInfo {
   currentlyEmployed: boolean;
   workAuthorization?: boolean;   // legally authorized to work in target country
   requiresSponsorship?: boolean; // needs visa sponsorship now or in the future
+  phoneDeviceType?: 'mobile' | 'landline' | ''; // some ATS (Workday) ask for this alongside the number
 }
 
 export interface ComplianceAnswers {

@@ -6,6 +6,7 @@ import { isDev, getDevConfig } from '../config/devMode';
 import { initSelectionToolbar } from './selectionToolbar';
 import { initSidebarHost } from './sidebarHost';
 import { initFieldFixOverlay, registerAiField, updateFieldStatus, verifyFieldWrite } from './fieldFixOverlay';
+import { isWorkdayPage, activateNestedWorkdaySelect } from './workday';
 
 interface FillResult {
   fields: FieldLogEntry[];
@@ -718,7 +719,10 @@ const LGBTQ_KEYWORDS: Record<string, string[]> = {
 // Returns the fill target for well-known demographic/legal fields, or null if unknown.
 // Keywords is an ordered array — callers try each in sequence and use the first match.
 // Returning null means "skip this field entirely" (e.g., LGBTQ when user opted out).
-function getKnownFieldValue(hint: string, resumeData: any): { keywords: string[]; label: string } | null {
+// categoryKeywords is optional — only used by the Workday nested-dropdown fallback
+// (activateNestedWorkdaySelect) when the target option lives inside a category
+// submenu rather than being directly selectable (see workday.ts).
+function getKnownFieldValue(hint: string, resumeData: any): { keywords: string[]; label: string; categoryKeywords?: string[] } | null {
   const c = resumeData?.compliance;
   const p = resumeData?.personal;
   const vd = resumeData?.voluntaryDisclosure;
@@ -800,6 +804,20 @@ function getKnownFieldValue(hint: string, resumeData: any): { keywords: string[]
     return { keywords: LGBTQ_KEYWORDS[c.lgbtqIdentity] ?? ['prefer not'], label: 'Sexual Orientation' };
   }
 
+  // ── Previously Employed At This Company ───────────────────────────────────────
+  // "Have you previously worked for / are you currently working for [Company]?"
+  // Too risky to let AI guess — a wrong "Yes" here can sink an application. The
+  // question text always names the employer, so match it against the candidate's
+  // own work history instead of asking Claude to invent an answer.
+  if (/previously.{0,15}(?:worked|employ)|worked.{0,15}previously|(?:current|former)\s+(?:employee|contractor)\s+of|currently\s+(?:working|employed).{0,20}for\b/i.test(hint)) {
+    const workHistory: any[] = resumeData?.workHistory || [];
+    const workedThere = workHistory.some(w => {
+      const co = (w?.company || '').trim().toLowerCase();
+      return co.length > 2 && hint.includes(co);
+    });
+    return { keywords: [workedThere ? 'yes' : 'no'], label: 'Previously Employed At This Company' };
+  }
+
   // ── Relocation / Commute ──────────────────────────────────────────────────────
   if (/relocat/i.test(hint)) return { keywords: [p?.willingToRelocate ? 'yes' : 'no'], label: 'Relocation' };
   if (/commut/i.test(hint)) return { keywords: [p?.ableToCommute ? 'yes' : 'no'], label: 'Commute' };
@@ -814,10 +832,20 @@ function getKnownFieldValue(hint: string, resumeData: any): { keywords: string[]
     return { keywords: [locStr, loc2.city].filter(Boolean), label: 'Location' };
   }
 
+  // ── Phone Device Type (Workday: "Personal Mobile" / "Personal Landline") ─────
+  if (/phone.{0,10}(?:type|device)|device.?type/i.test(hint)) {
+    const dt = p?.phoneDeviceType;
+    if (!dt) return null; // no preference set in Settings — leave the field alone
+    return { keywords: [dt === 'landline' ? 'landline' : 'mobile'], label: 'Phone Device Type' };
+  }
+
   // ── Referral / "Hear about us" ────────────────────────────────────────────────
   // Match label text OR field name/id attributes like referral_source, source_id, how_heard
   if (/hear.*about|how.*hear|how.*find.*(?:us|job|role|position|opening)|referral|refer.*source|source.*refer|learn.*about.*(?:role|job|opening|us|position|opportunit)/i.test(hint)) {
-    return { keywords: ['linkedin'], label: 'Referral Source' };
+    // categoryKeywords: Workday nests this under a "Social Media/Job Board"
+    // category rather than listing LinkedIn as a top-level option — see
+    // activateNestedWorkdaySelect in workday.ts.
+    return { keywords: ['linkedin'], label: 'Referral Source', categoryKeywords: ['social media', 'job board'] };
   }
 
   return null;
@@ -955,18 +983,31 @@ function fillApplicationForm(resumeData: any): FillResult {
     return emptyResult;
   }
 
-  const loc = typeof p.location === 'object' ? p.location : { city: '', state: '', country: '' };
+  const loc = typeof p.location === 'object' ? p.location : { city: '', state: '', country: '', addressLine1: '', zipCode: '' };
   const fullName = `${p.firstName} ${p.lastName}`.trim();
 
   const mappings: Array<{ patterns: RegExp; value: string; label: string }> = [
     { patterns: /first.?name|given.?name|fname/,                value: p.firstName,   label: 'First Name' },
     { patterns: /last.?name|family.?name|surname|lname/,         value: p.lastName,    label: 'Last Name' },
-    { patterns: /full.?name|your.?name|\bname\b|applicant.?name/, value: fullName,      label: 'Full Name' },
+    // Negative lookahead excludes third-party-name questions ("please provide their
+    // name and affiliation" for a referral, emergency contact, reference, etc.) —
+    // \bname\b alone is too broad and was filling the candidate's own name into
+    // "did someone refer you?" fields, pre-empting the AI open-ended pass.
+    { patterns: /^(?!.*(?:refer|emergency contact|their name)).*(?:full.?name|your.?name|\bname\b|applicant.?name)/, value: fullName, label: 'Full Name' },
     { patterns: /e.?mail/,                                       value: p.email,       label: 'Email' },
-    { patterns: /phone|telephone|mobile|cell|\btel\b/,            value: p.phone,       label: 'Phone' },
+    // Negative lookahead excludes "Phone Extension" — the plain \bphone\b match
+    // was filling the applicant's full phone number into an unrelated extension
+    // field that should stay empty when there's no extension on file.
+    { patterns: /^(?!.*(?:extension|\bext\b)).*(?:phone|telephone|mobile|cell|\btel\b)/, value: p.phone, label: 'Phone' },
     { patterns: /city/,                                          value: loc.city,      label: 'City' },
     { patterns: /\bstate\b|\bprovince\b/,                        value: loc.state,     label: 'State' },
     { patterns: /country/,                                       value: loc.country,   label: 'Country' },
+    // Must come before the generic Location/Address fallback below — Workday
+    // groups City/State/Postal Code/Address Line 1 under a shared "Address"
+    // section heading, which was bleeding into the postal code field's hint and
+    // getting it filled with "city, state" text instead of a real zip code.
+    { patterns: /postal.?code|zip.?code|\bzip\b/,                value: loc.zipCode || '', label: 'Postal/Zip Code' },
+    { patterns: /address.{0,4}line.{0,4}1\b|street.?address/,    value: loc.addressLine1 || '', label: 'Address Line 1' },
     { patterns: /location|address/,                              value: [loc.city, loc.state, loc.country].filter(Boolean).join(', '), label: 'Location' },
     { patterns: /linkedin/,                                      value: resumeData.onlinePresence?.linkedinUrl || '', label: 'LinkedIn' },
     { patterns: /github/,                                        value: resumeData.onlinePresence?.githubUrl || '',   label: 'GitHub' },
@@ -986,7 +1027,7 @@ function fillApplicationForm(resumeData: any): FillResult {
   let filledCount = 0;
   const fieldLogs: FieldLogEntry[] = [];
 
-  const isWorkday = /workday\.com|myworkdayjobs\.com/.test(window.location.hostname);
+  const onWorkday = isWorkdayPage();
 
   const inDevMode = isDev();
   const devConfig = inDevMode ? getDevConfig() : null;
@@ -1016,7 +1057,7 @@ function fillApplicationForm(resumeData: any): FillResult {
 
     // On Workday, skip country/state — these are cascading dropdowns that trigger
     // API calls using the text value as an internal ID, crashing the form when wrong
-    if (isWorkday && /\bcountry\b|\bstate\b|\bprovince\b/.test(hint)) {
+    if (onWorkday && /\bcountry\b|\bstate\b|\bprovince\b/.test(hint)) {
       logger.debug(`Skipping Workday cascading dropdown — hint: "${hint.slice(0, 60)}"`);
       return;
     }
@@ -1091,14 +1132,11 @@ function fillApplicationForm(resumeData: any): FillResult {
 
   showFillNotification(filledCount, totalFields);
 
-  // Fill radio button groups (sponsorship, work authorization, relocation, etc.)
-  const radioLogs = fillRadioGroups(resumeData);
-
   // Try to get job context for log enrichment
   const jobData = extractJobData();
 
   return {
-    fields: [...fieldLogs, ...radioLogs],
+    fields: fieldLogs,
     jobTitle: jobData?.title || '',
     company: jobData?.company || '',
     boardType: detectBoardType(window.location.href),
@@ -1124,8 +1162,13 @@ function getRadioGroupHint(radio: HTMLInputElement): string {
   return radio.name.toLowerCase();
 }
 
-function fillRadioGroups(resumeData: any): FieldLogEntry[] {
-  const p = resumeData?.personal;
+async function fillRadioGroups(
+  resumeData: any,
+  resumeContent: string,
+  jobDescription: string,
+  companyName: string,
+  smsConsentPref: 'yes' | 'no'
+): Promise<FieldLogEntry[]> {
   const radioInputs = document.querySelectorAll<HTMLInputElement>('input[type="radio"]');
   const groups = new Map<string, HTMLInputElement[]>();
   const logs: FieldLogEntry[] = [];
@@ -1137,24 +1180,56 @@ function fillRadioGroups(resumeData: any): FieldLogEntry[] {
     groups.get(name)!.push(radio);
   });
 
-  groups.forEach((radios, groupName) => {
+  const radioOptionText = (r: HTMLInputElement): string => {
+    const labelEl = r.id ? document.querySelector(`label[for="${r.id}"]`) : null;
+    return (labelEl?.textContent || r.value || r.parentElement?.textContent || '').toLowerCase();
+  };
+
+  for (const [groupName, radios] of groups) {
     const hint = getRadioGroupHint(radios[0]);
     const label = getFieldLabel(radios[0]) || hint.slice(0, 80);
+    const isSmsConsent = isSmsConsentField(hint);
 
-    let targetValue: 'yes' | 'no' | null = null;
+    // Ordered candidate keywords to try against this group's options — may be a
+    // single yes/no value, or a multi-value set for enum-style fields like gender/
+    // race/veteran (['asian'], ['male', 'man'], etc.).
+    let candidateKeywords: string[] | null = null;
     let matchedReason: string | null = null;
+    let isAiAnswer = false;
 
-    // Use the shared known-field registry so radio groups stay in sync with
-    // select elements and the user's resume data (no more hardcoded defaults).
-    const known = getKnownFieldValue(hint, resumeData);
-    const yesOrNo = known?.keywords.find(k => k === 'yes' || k === 'no');
-    if (yesOrNo) {
-      targetValue = yesOrNo as 'yes' | 'no';
+    if (isSmsConsent) {
+      candidateKeywords = [smsConsentPref];
+      matchedReason = 'SMS Consent Preference';
     } else {
-      matchedReason = 'No matching pattern for radio group';
+      // Use the shared known-field registry so radio groups stay in sync with
+      // select elements and the user's resume data (no more hardcoded defaults).
+      const known = getKnownFieldValue(hint, resumeData);
+      if (known) {
+        candidateKeywords = known.keywords;
+        matchedReason = known.label;
+      }
     }
 
-    if (!targetValue) {
+    // AI fallback is scoped to genuine 2-option Yes/No radio groups ONLY. Enum
+    // fields (gender, race, veteran — 3+ options with no known match) must never
+    // take this path: a fuzzy "no" match can hit unrelated option text (e.g. "no"
+    // inside "Hispanic or Lati-NO"), picking a wrong option instead of leaving
+    // the field honestly unfilled.
+    if (!candidateKeywords && !isSmsConsent && radios.length === 2) {
+      const hasYes = radios.some(r => /^\s*yes\b/.test(radioOptionText(r)));
+      const hasNo  = radios.some(r => /^\s*no\b/.test(radioOptionText(r)));
+      if (hasYes && hasNo) {
+        emitFillProgress({ type: 'ai_thinking', label: label.slice(0, 60) });
+        const ai = await requestYesNoAnswer({ fieldLabel: label || hint, resumeContent, jobDescription, companyName });
+        if (ai?.answer) {
+          candidateKeywords = [ai.answer];
+          matchedReason = 'Generated by Claude (yes_no)';
+          isAiAnswer = true;
+        }
+      }
+    }
+
+    if (!candidateKeywords) {
       logs.push({
         fieldName: groupName,
         fieldType: 'radio',
@@ -1162,18 +1237,19 @@ function fillRadioGroups(resumeData: any): FieldLogEntry[] {
         fieldHint: hint.slice(0, 120),
         filled: false,
         value: null,
-        reason: matchedReason || 'No matching pattern for radio group',
+        reason: matchedReason ? `No radio option matched [${matchedReason}]` : 'No matching pattern for radio group',
       });
-      return;
+      continue;
     }
 
-    // Find the radio whose value or label text matches yes/no
-    const target = radios.find(r => {
-      const val = r.value.toLowerCase();
-      const labelEl = document.querySelector(`label[for="${r.id}"]`);
-      const labelText = (labelEl?.textContent || r.parentElement?.textContent || '').toLowerCase();
-      return val === targetValue || val.startsWith(targetValue!) || labelText.includes(targetValue!);
-    });
+    // Try each candidate keyword against every radio's value/label text — same
+    // fuzzy matching fillSelectElements already uses for <select> — first match wins.
+    let target: HTMLInputElement | undefined;
+    let matchedValue = '';
+    for (const kw of candidateKeywords) {
+      target = radios.find(r => matchesKeyword(r.value, kw) || matchesKeyword(radioOptionText(r), kw));
+      if (target) { matchedValue = kw; break; }
+    }
 
     if (target) {
       target.checked = true;
@@ -1186,18 +1262,22 @@ function fillRadioGroups(resumeData: any): FieldLogEntry[] {
         : target.closest('label');
       if (labelEl) labelEl.click();
       else target.dispatchEvent(new Event('click', { bubbles: true }));
-      logger.debug(`✓ Radio "${groupName}" → "${targetValue}" (hint: "${hint.slice(0, 60)}")`);
+      logger.debug(`✓ Radio "${groupName}" → "${matchedValue}" (hint: "${hint.slice(0, 60)}")`);
       logs.push({
         fieldName: groupName,
         fieldType: 'radio',
         fieldLabel: label,
         fieldHint: hint.slice(0, 120),
         filled: true,
-        value: targetValue,
-        reason: null,
+        value: matchedValue,
+        reason: matchedReason,
+        generatedByAI: isAiAnswer,
       });
+      // Attach the "learn from a manual override" listener AFTER our own synthetic
+      // events above have already fired, so it only fires on real user interaction.
+      if (isSmsConsent) watchSmsConsentRadios(radios);
     } else {
-      logger.debug(`✗ Radio "${groupName}" — no option matched "${targetValue}"`);
+      logger.debug(`✗ Radio "${groupName}" — no option matched [${candidateKeywords.join(', ')}]`);
       logs.push({
         fieldName: groupName,
         fieldType: 'radio',
@@ -1205,10 +1285,11 @@ function fillRadioGroups(resumeData: any): FieldLogEntry[] {
         fieldHint: hint.slice(0, 120),
         filled: false,
         value: null,
-        reason: `No radio option matched "${targetValue}"`,
+        reason: `No radio option matched [${candidateKeywords.join(', ')}]`,
       });
+      if (isSmsConsent) watchSmsConsentRadios(radios);
     }
-  });
+  }
 
   return logs;
 }
@@ -1230,7 +1311,13 @@ function getButtonGroupContextHint(container: HTMLElement): string {
   return '';
 }
 
-function fillButtonGroups(resumeData: any): FieldLogEntry[] {
+async function fillButtonGroups(
+  resumeData: any,
+  resumeContent: string,
+  jobDescription: string,
+  companyName: string,
+  smsConsentPref: 'yes' | 'no'
+): Promise<FieldLogEntry[]> {
   const logs: FieldLogEntry[] = [];
   const visited = new Set<Element>();
 
@@ -1260,20 +1347,50 @@ function fillButtonGroups(resumeData: any): FieldLogEntry[] {
     const hint = getButtonGroupContextHint(parent);
     if (!hint) continue;
 
-    const known = getKnownFieldValue(hint, resumeData);
-    if (!known) {
+    const isSmsConsent = isSmsConsentField(hint);
+    let target: 'yes' | 'no' | null = null;
+    let matchedReason: string | null = null;
+
+    if (isSmsConsent) {
+      target = smsConsentPref;
+      matchedReason = 'SMS Consent Preference';
+    } else {
+      const known = getKnownFieldValue(hint, resumeData);
+      target = (known?.keywords.find(k => k === 'yes' || k === 'no') as 'yes' | 'no' | undefined) ?? null;
+    }
+
+    // No known pattern — ask Claude to decide, same as open-ended text fields.
+    if (!target && !isSmsConsent) {
+      emitFillProgress({ type: 'ai_thinking', label: hint.slice(0, 60) });
+      const ai = await requestYesNoAnswer({ fieldLabel: hint, resumeContent, jobDescription, companyName });
+      if (ai?.answer) {
+        target = ai.answer;
+        matchedReason = 'Generated by Claude (yes_no)';
+      }
+    }
+
+    if (!target) {
       logs.push({ fieldName: hint.slice(0, 50), fieldType: 'button-group', fieldLabel: hint.slice(0, 80), fieldHint: hint.slice(0, 120), filled: false, value: null, reason: 'No matching pattern' });
       continue;
     }
-
-    const target = known.keywords.find(k => k === 'yes' || k === 'no');
-    if (!target) continue;
 
     const btnToClick = sibs[target === 'yes' ? yesIdx : noIdx] as HTMLButtonElement | null;
     if (btnToClick && !(btnToClick as HTMLButtonElement).disabled) {
       btnToClick.click();
       logger.debug(`✓ Button group "${hint.slice(0, 60)}" → "${target}"`);
-      logs.push({ fieldName: hint.slice(0, 50), fieldType: 'button-group', fieldLabel: hint.slice(0, 80), fieldHint: hint.slice(0, 120), filled: true, value: target, reason: null });
+      logs.push({
+        fieldName: hint.slice(0, 50),
+        fieldType: 'button-group',
+        fieldLabel: hint.slice(0, 80),
+        fieldHint: hint.slice(0, 120),
+        filled: true,
+        value: target,
+        reason: matchedReason,
+        generatedByAI: matchedReason === 'Generated by Claude (yes_no)',
+      });
+      // Attach the "learn from a manual override" listener AFTER the click above,
+      // so it only fires on real user interaction, not our own synthetic click.
+      if (isSmsConsent) watchSmsConsentButtons(sibs, yesIdx, noIdx);
     }
   }
 
@@ -1396,6 +1513,75 @@ function showFillNotification(filled: number, total: number, customMsg?: string)
   setTimeout(() => notif.remove(), 5000);
 }
 
+// Ask background to resolve a job-specific Yes/No question that has no known-field
+// pattern (e.g. "comfortable working 3 days/week in office?") — used as a fallback
+// for radio and button groups, mirroring the AI fallback already used for text fields.
+function requestYesNoAnswer(params: {
+  fieldLabel: string;
+  resumeContent: string;
+  jobDescription: string;
+  companyName: string;
+}): Promise<{ answer: 'yes' | 'no' | null; confidence: number } | null> {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage({ action: 'generateYesNo', ...params }, (response) => {
+      if (chrome.runtime.lastError) {
+        logger.warn('generateYesNo error:', chrome.runtime.lastError.message);
+        resolve(null);
+      } else {
+        resolve(response || null);
+      }
+    });
+  });
+}
+
+// ── SMS / text-message consent preference ──────────────────────────────────────
+// Not a resume field — a standalone learned preference. Defaults to "no" until the
+// user answers one of these on a live form, at which point their choice is saved
+// and reused everywhere else. See fillRadioGroups / fillButtonGroups.
+const SMS_CONSENT_PATTERN =
+  /text.?message|\bsms\b.{0,30}(consent|updat|opt)|communication.?consent|consent.*receiv.*text|receiv.*text.*message/i;
+
+function isSmsConsentField(hint: string): boolean {
+  return SMS_CONSENT_PATTERN.test(hint);
+}
+
+function getSmsConsentPref(): Promise<'yes' | 'no'> {
+  return new Promise((resolve) => {
+    chrome.storage.local.get(['jae_sms_consent_pref'], (res) => {
+      resolve(res.jae_sms_consent_pref === 'yes' ? 'yes' : 'no');
+    });
+  });
+}
+
+function persistSmsConsentPref(value: 'yes' | 'no'): void {
+  chrome.storage.local.set({ jae_sms_consent_pref: value });
+  showFillNotification(1, 1, `Preference updated — text message consent set to "${value === 'yes' ? 'Yes' : 'No'}"`);
+}
+
+// Attach once per radio group; fires only on genuine user interaction since callers
+// register this after their own synthetic fill has already dispatched its events.
+function watchSmsConsentRadios(radios: HTMLInputElement[]): void {
+  if (!radios.length || radios[0].dataset.jaeSmsWatched) return;
+  radios.forEach(r => {
+    r.dataset.jaeSmsWatched = '1';
+    r.addEventListener('change', () => {
+      if (!r.checked) return;
+      const labelEl = r.id ? document.querySelector(`label[for="${r.id}"]`) : null;
+      const text = (labelEl?.textContent || r.value || r.parentElement?.textContent || '').toLowerCase();
+      persistSmsConsentPref(text.includes('yes') ? 'yes' : 'no');
+    });
+  });
+}
+
+function watchSmsConsentButtons(buttons: HTMLElement[], yesIdx: number, noIdx: number): void {
+  const yesBtn = buttons[yesIdx];
+  const noBtn = buttons[noIdx];
+  if (!yesBtn || !noBtn || yesBtn.dataset.jaeSmsWatched) return;
+  yesBtn.dataset.jaeSmsWatched = '1';
+  yesBtn.addEventListener('click', () => persistSmsConsentPref('yes'));
+  noBtn.addEventListener('click', () => persistSmsConsentPref('no'));
+}
+
 // Ask background to generate an AI answer for an unfilled open-ended field
 function requestAIAnswer(params: {
   fieldLabel: string;
@@ -1458,7 +1644,12 @@ async function fillOpenEndedWithAI(
       const known = getKnownFieldValue(richHint, resumeData);
       if (known) {
         logger.debug(`Known-field fill (custom-select) "${known.label}": keywords="${known.keywords.join(', ')}"`);
-        const filled = await activateCustomSelect(el as HTMLInputElement, selectContainer, known.keywords);
+        let filled = await activateCustomSelect(el as HTMLInputElement, selectContainer, known.keywords);
+        if (!filled && known.categoryKeywords && isWorkdayPage()) {
+          // Flat match failed — Workday nests this option inside a category
+          // submenu (e.g. LinkedIn under "Social Media/Job Board").
+          filled = await activateNestedWorkdaySelect(el as HTMLInputElement, selectContainer, known.keywords, known.categoryKeywords);
+        }
         if (filled) {
           const fieldName = el.name || el.id || '';
           result.fields.push({ fieldName, fieldType: 'select', fieldLabel: label, fieldHint: hint, filled: true, value: known.keywords[0], reason: `Known field: ${known.label}` });
@@ -1762,10 +1953,16 @@ async function runFill(
       }
     }
 
+    const jobDescription: string = jobData?.description || '';
+    const smsConsentPref = await getSmsConsentPref();
+
     const result = fillApplicationForm(resumeData);
     const selectLogs = fillSelectElements(resumeData);
     result.fields.push(...selectLogs);
-    const buttonGroupLogs = fillButtonGroups(resumeData);
+
+    const radioLogs = await fillRadioGroups(resumeData, resumeText, jobDescription, result.company, smsConsentPref);
+    result.fields.push(...radioLogs);
+    const buttonGroupLogs = await fillButtonGroups(resumeData, resumeText, jobDescription, result.company, smsConsentPref);
     result.fields.push(...buttonGroupLogs);
 
     for (const f of result.fields) {
@@ -1777,8 +1974,6 @@ async function runFill(
         });
       }
     }
-
-    const jobDescription: string = jobData?.description || '';
 
     await fillOpenEndedWithAI(result, resumeData, resumeText, jobDescription);
 
