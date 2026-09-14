@@ -431,6 +431,17 @@
     .qa-bank-item .qa-edit-form { display: none; }
     .qa-bank-item.editing .qa-edit-form { display: block; }
     .qa-bank-empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
+    .match-badge {
+      display: inline-block;
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--accent);
+      background: rgba(79,70,229,0.08);
+      border-radius: 4px;
+      padding: 1px 6px;
+      margin-left: 6px;
+      vertical-align: middle;
+    }
     #qaPreviewPanel { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
     #qaBankSection { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); }
     #qaBankHeader { font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 10px; }
@@ -454,8 +465,10 @@
     <button class="nav-item active" data-section="resume">Resume</button>
     <button class="nav-item" data-section="projects">Projects</button>
     <button class="nav-item" data-section="api-key">API Key</button>
+    <button class="nav-item" data-section="ai-model">AI Model</button>
     <button class="nav-item" data-section="preferences">Preferences</button>
     <button class="nav-item" data-section="questions">Q&amp;A Bank</button>
+    <button class="nav-item" data-section="collected">Collected Input</button>
     <button class="nav-item" data-section="data">Import / Export</button>
     <button class="nav-item" data-section="form-logs">Form Logs</button>
   </nav>
@@ -880,6 +893,38 @@
       </div>
     </div>
 
+    <!-- ===== AI MODEL SECTION ===== -->
+    <div class="settings-section" id="section-ai-model">
+      <h1 class="page-title">AI Model</h1>
+      <div class="card">
+        <div class="card-title" style="margin-bottom:6px;">Model Selection</div>
+        <div class="card-desc" style="margin-bottom:16px;">
+          Choose which Claude model handles each kind of task. <strong>Answer Generation</strong> matters most for
+          quality — it writes your open-ended application answers and cover letters, so a stronger model here
+          produces more specific, natural-sounding text. <strong>Quick Tasks</strong> (resume parsing, yes/no
+          questions, Q&amp;A extraction) run constantly in the background, so a fast, cheap model works fine there.
+        </div>
+
+        <label for="answerModel">Answer Generation <span style="color:var(--muted);font-weight:400;">— open-ended answers, cover letters</span></label>
+        <select id="answerModel" style="width:100%;padding:8px 10px;background:var(--subtle);border:1px solid var(--border);border-radius:var(--radius-sm);color:var(--text);font-size:13px;font-family:inherit;margin-bottom:14px;"></select>
+
+        <label for="fastModel">Quick Tasks <span style="color:var(--muted);font-weight:400;">— parsing, classification, yes/no questions</span></label>
+        <select id="fastModel" style="width:100%;padding:8px 10px;background:var(--subtle);border:1px solid var(--border);border-radius:var(--radius-sm);color:var(--text);font-size:13px;font-family:inherit;margin-bottom:14px;"></select>
+
+        <div class="help-text" style="margin-bottom:14px;">
+          Opus/Sonnet 5 and Opus/Sonnet 4.6+ models also get extended thinking automatically when used for Answer
+          Generation — the model reasons about what the question is actually asking before writing, which costs a
+          little more latency and tokens in exchange for noticeably less generic answers.
+        </div>
+
+        <div style="display:flex;gap:8px;">
+          <button class="btn-primary" id="saveModelSettingsBtn">Save Model Settings</button>
+          <button class="btn-secondary" id="resetModelSettingsBtn">Reset to Recommended</button>
+        </div>
+        <div id="modelSettingsStatus" class="status"></div>
+      </div>
+    </div>
+
     <!-- ===== PREFERENCES SECTION ===== -->
     <div class="settings-section" id="section-preferences">
       <h1 class="page-title">Preferences</h1>
@@ -906,6 +951,17 @@
               <div style="font-size:12px;color:var(--muted);margin-top:2px;">Default answer for "consent to receive text messages" style questions on application forms. Updates automatically if you answer one manually.</div>
             </div>
             <button id="smsConsentToggleBtn" style="all:unset;cursor:pointer;padding:7px 14px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--subtle);color:var(--text);font-size:12.5px;font-weight:500;font-family:inherit;transition:background 0.15s,border-color 0.15s;flex-shrink:0;">No</button>
+          </div>
+        </div>
+
+        <div style="margin-bottom:20px;padding-bottom:18px;border-bottom:1px solid var(--border);">
+          <div style="font-size:13px;font-weight:600;color:var(--text);margin-bottom:8px;">Data Collection</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <div>
+              <div style="font-size:13px;color:var(--text);">Capture answers from applications</div>
+              <div style="font-size:12px;color:var(--muted);margin-top:2px;">Save answers you type or edit on real job applications so they can help generate future answers. Review captures under Collected Input before they're used.</div>
+            </div>
+            <button id="collectAnswersToggleBtn" style="all:unset;cursor:pointer;padding:7px 14px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--subtle);color:var(--text);font-size:12.5px;font-weight:500;font-family:inherit;transition:background 0.15s,border-color 0.15s;flex-shrink:0;">On</button>
           </div>
         </div>
 
@@ -959,6 +1015,32 @@
           </div>
           <div id="qaBankList"></div>
         </div>
+      </div>
+    </div>
+
+    <!-- ===== COLLECTED INPUT SECTION ===== -->
+    <div class="settings-section" id="section-collected">
+      <h1 class="page-title">Collected Input</h1>
+      <div class="card">
+        <div class="card-title" style="margin-bottom:6px;">Answers From Real Applications</div>
+        <div class="card-desc" style="margin-bottom:16px;">As you fill out real job applications, answers you type yourself or edit from an AI draft are captured here. Review them below and promote the ones worth reusing — they'll help Claude generate more accurate, personalized answers on future applications.</div>
+
+        <div class="subtab-bar">
+          <button class="subtab-btn active" data-subtab="collected-active">Used in Future Applications</button>
+          <button class="subtab-btn" data-subtab="collected-pending">Needs Evaluation</button>
+        </div>
+
+        <div class="resume-subtab active" id="subtab-collected-active">
+          <div id="collectedActiveHeader" style="font-size:13px;font-weight:600;color:var(--muted);margin-bottom:10px;"></div>
+          <div id="collectedActiveList"></div>
+        </div>
+
+        <div class="resume-subtab" id="subtab-collected-pending">
+          <div id="collectedPendingHeader" style="font-size:13px;font-weight:600;color:var(--muted);margin-bottom:10px;"></div>
+          <div id="collectedPendingList"></div>
+        </div>
+
+        <div id="collectedStatus" class="status" style="margin-top:10px;"></div>
       </div>
     </div>
 

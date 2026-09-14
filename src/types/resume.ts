@@ -19,6 +19,10 @@ export interface FieldLogEntry {
   // Set only for AI-generated text/textarea answers whose read-back check
   // found the value didn't stick (e.g. reverted by a controlled-component re-render).
   status?: 'unconfirmed';
+  // Identifies this field in the sidebar's per-field Refill registry (content.ts).
+  // Absent for field types Refill doesn't cover yet (custom-select/React-Select
+  // dropdowns, Workday cascading country/state — see refillField in content.ts).
+  refillId?: number;
 }
 
 export interface FormLogEntry {
@@ -42,6 +46,26 @@ export interface PersonalQA {
   question: string;
   answer: string;
   addedAt: number;
+}
+
+// "Collected Input" — answers captured from real applications (manual fill-ins on
+// needs_input fields, or edits to an AI-generated answer), distinct from the
+// hand-curated jae_qa_bank. Active feeds generation prompts; Pending is a review
+// queue that only reaches Active when the user explicitly promotes an entry.
+export interface CollectedAnswer {
+  id: string;
+  question: string;
+  answer: string;
+  source: 'manual' | 'ai-edit';
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CollectedPendingAnswer extends CollectedAnswer {
+  capturedAt: number;
+  // Set at capture time if the normalized question already matches an entry in
+  // jae_collected_active — surfaced during Pending review, doesn't block capture.
+  matchesActive?: boolean;
 }
 
 export interface Project {

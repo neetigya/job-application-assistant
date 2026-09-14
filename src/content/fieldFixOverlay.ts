@@ -15,7 +15,9 @@ export interface AiFieldMeta {
 }
 
 export type FieldStatus = 'filled' | 'unconfirmed';
-export type RewriteSource = 'regenerate' | 'custom';
+// 'organic' = the user edited the field directly (typed over it) rather than
+// through the popup's Regenerate/Write custom actions.
+export type RewriteSource = 'regenerate' | 'custom' | 'organic';
 
 export type FieldWriter = (el: HTMLElement, val: string) => void;
 
@@ -27,7 +29,9 @@ export type Requester = (params: {
   companyName:    string;
 }) => Promise<{ answer: string; questionType: string; confidence: number } | null>;
 
-export type OnRewritten = (id: number, value: string, status: FieldStatus, source: RewriteSource) => void;
+// meta is passed through so callers (content.ts) can capture the question text
+// for "Collected Input" without needing a separate registry lookup.
+export type OnRewritten = (id: number, value: string, status: FieldStatus, source: RewriteSource, meta: AiFieldMeta) => void;
 
 type TextEl = HTMLInputElement | HTMLTextAreaElement;
 
@@ -309,14 +313,14 @@ async function onRegenerate(id: number): Promise<void> {
   entry.status = 'filled';
   renderPopupBody(id);
   applyIconAppearance('filled');
-  onRewritten?.(id, res.answer, 'filled', 'regenerate');
+  onRewritten?.(id, res.answer, 'filled', 'regenerate', entry.meta);
 
   const ok = await verifyFieldWrite(entry.el, res.answer);
   if (!ok) {
     entry.status = 'unconfirmed';
     applyIconAppearance('unconfirmed');
     if (popupOpen && currentIconId === id) renderPopupBody(id);
-    onRewritten?.(id, res.answer, 'unconfirmed', 'regenerate');
+    onRewritten?.(id, res.answer, 'unconfirmed', 'regenerate', entry.meta);
   }
 }
 
@@ -331,16 +335,26 @@ function onWriteCustomSave(id: number, text: string): void {
   entry.status = 'filled';
   renderPopupBody(id);
   applyIconAppearance('filled');
-  onRewritten?.(id, trimmed, 'filled', 'custom');
+  onRewritten?.(id, trimmed, 'filled', 'custom', entry.meta);
 
   verifyFieldWrite(entry.el, trimmed).then(ok => {
     if (!ok) {
       entry.status = 'unconfirmed';
       applyIconAppearance('unconfirmed');
       if (popupOpen && currentIconId === id) renderPopupBody(id);
-      onRewritten?.(id, trimmed, 'unconfirmed', 'custom');
+      onRewritten?.(id, trimmed, 'unconfirmed', 'custom', entry.meta);
     }
   });
+}
+
+// External entry point for the sidebar's per-field Refill button — the exact same
+// regenerate path the on-page fix-icon's own "Regenerate" button uses, just invoked
+// remotely instead of from a click on the icon's popup. Returns false if `id` isn't
+// a registered AI-text field (e.g. stale after a page navigation).
+export async function triggerRegenerate(id: number): Promise<boolean> {
+  if (!registry.has(id)) return false;
+  await onRegenerate(id);
+  return true;
 }
 
 // ── Document-level listeners ──────────────────────────────────────────────────
@@ -360,7 +374,35 @@ function onFocusIn(e: FocusEvent): void {
   showIconFor(id, target as TextEl);
 }
 
-function onFocusOut(): void {
+// Detects an "organic" edit — the user typed directly into a registered AI-written
+// field instead of using the popup's Regenerate/Write custom actions. Compares the
+// live DOM value against the last value we know we wrote; a mismatch means the user
+// changed it themselves, so it's reported through the same onRewritten callback
+// (source: 'organic') for Collected Input capture. No verifyFieldWrite needed here —
+// we're reading the value the user just left in the field, not writing one ourselves.
+function detectOrganicEdit(target: HTMLElement): void {
+  const id = elToId.get(target);
+  if (id == null) return;
+  const entry = registry.get(id);
+  if (!entry) return;
+  const live = (target as TextEl).value.trim();
+  if (live && live !== entry.value.trim()) {
+    entry.value = live;
+    onRewritten?.(id, live, entry.status, 'organic', entry.meta);
+  }
+}
+
+function onFocusOut(e: FocusEvent): void {
+  const path = e.composedPath();
+  const target = (path[0] as HTMLElement) || (e.target as HTMLElement);
+  // isTrusted excludes a page script synthesizing its own blur/focusout (some
+  // form frameworks dispatch one to trigger their own validation) from being
+  // misread as the user editing the field. It does NOT protect against a real,
+  // user-triggered blur firing after the site has already silently clobbered
+  // the value via its own re-render outside the verifyFieldWrite window — that's
+  // the same open race the 'unconfirmed' read-back state exists to catch at
+  // write-time, not something this check can close.
+  if (e.isTrusted) detectOrganicEdit(target);
   blurTimer = setTimeout(() => { if (!popupOpen) hideIcon(); }, 150);
 }
 

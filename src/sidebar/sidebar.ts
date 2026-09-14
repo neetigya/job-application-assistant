@@ -224,13 +224,147 @@ function updateHeaderSubtitle(): void {
   }
 }
 
-function showResult(text: string): void {
+// ── Answer versions (original + rolling revisions) ─────────────────────────────
+// Original is pinned and never evicts; up to 2 revisions roll FIFO among
+// themselves. Each revision is applied to the most recent revision (or the
+// original if none yet), so instructions compound rather than each re-applying
+// to the original independently — see runRevise().
+
+interface GenContext {
+  question:       string; // fieldLabel for 'answer', task text for 'coverLetter'
+  jobDescription: string;
+  companyName:    string;
+  resumeContent:  string;
+}
+interface AnswerVersion { label: string; text: string; }
+
+let lastGenContext: GenContext | null = null;
+let originalVersion: AnswerVersion | null = null;
+let revisionVersions: AnswerVersion[] = []; // oldest first, max 2
+let revisionCounter = 0;
+
+function currentVersionText(): string {
+  return revisionVersions.length
+    ? revisionVersions[revisionVersions.length - 1].text
+    : (originalVersion?.text || '');
+}
+
+function buildVersionCard(label: string, text: string): HTMLElement {
+  const card = document.createElement('div');
+  card.className = 'version-card';
+
+  const head = document.createElement('div');
+  head.className = 'version-card-head';
+
+  const labelEl = document.createElement('span');
+  labelEl.className = 'version-label';
+  labelEl.textContent = label;
+
+  const copyBtn = document.createElement('button');
+  copyBtn.className = 'sm-btn';
+  copyBtn.textContent = 'Copy';
+  copyBtn.addEventListener('click', () => {
+    copyToClipboard(text);
+    flashBtn(copyBtn, 'Copied');
+  });
+
+  head.appendChild(labelEl);
+  head.appendChild(copyBtn);
+
+  const textEl = document.createElement('div');
+  textEl.className = 'version-text';
+  textEl.textContent = text;
+
+  card.appendChild(head);
+  card.appendChild(textEl);
+  return card;
+}
+
+function renderVersions(): void {
+  const list = $('versions-list');
+  list.innerHTML = '';
+
+  if (originalVersion) list.appendChild(buildVersionCard('Original', originalVersion.text));
+  revisionVersions.forEach(v => list.appendChild(buildVersionCard(v.label, v.text)));
+
+  $('revise-row').classList.toggle('hidden', !originalVersion);
+}
+
+function setReviseStatus(msg: string, kind: 'error' | 'loading' | ''): void {
+  const el = $('revise-status');
+  el.textContent = msg;
+  el.className = 'revise-status' + (kind === 'error' ? ' error' : kind === 'loading' ? ' loading-text' : '');
+  el.classList.toggle('hidden', !msg);
+}
+
+function showResult(text: string, ctx: GenContext): void {
   const clean = cleanGeneratedText(text);
-  const sec  = $('result-section');
-  const area = $('result-area');
-  area.textContent = clean;
+  const sec = $('result-section');
+
+  lastGenContext = ctx;
+  originalVersion = { label: 'Original', text: clean };
+  revisionVersions = [];
+  revisionCounter = 0;
+  ($('revise-input') as HTMLTextAreaElement).value = '';
+  setReviseStatus('', '');
+
   sec.classList.remove('hidden');
+  renderVersions();
   sec.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  copyToClipboard(clean);
+}
+
+async function runRevise(): Promise<void> {
+  if (!lastGenContext) return;
+  const input = $('revise-input') as HTMLTextAreaElement;
+  const instruction = input.value.trim();
+  if (!instruction) return;
+
+  const currentText = currentVersionText();
+  if (!currentText) return;
+
+  const myReqId = ++reqCounter;
+  pendingReqId = myReqId;
+
+  const reviseBtn = $('revise-btn') as HTMLButtonElement;
+  reviseBtn.disabled = true;
+  input.disabled = true;
+  setReviseStatus('Revising…', 'loading');
+
+  const response = await apiRequest('reviseAnswer', {
+    question:       lastGenContext.question,
+    currentAnswer:  currentText,
+    instruction,
+    resumeContent:  lastGenContext.resumeContent,
+    jobDescription: lastGenContext.jobDescription,
+    companyName:    lastGenContext.companyName,
+  });
+
+  reviseBtn.disabled = false;
+  input.disabled = false;
+
+  if (pendingReqId !== myReqId) return; // superseded by a newer generate/revise
+  pendingReqId = null;
+
+  if (!response) {
+    setReviseStatus('No response — check your API key', 'error');
+    return;
+  }
+
+  const rawText: string = response.answer || '';
+  if (!rawText) {
+    setReviseStatus(response.error ? errorHtml(response.error) : 'Empty response', 'error');
+    return;
+  }
+
+  const clean = cleanGeneratedText(rawText);
+  revisionCounter += 1;
+  revisionVersions.push({ label: `Revision ${revisionCounter}`, text: clean });
+  if (revisionVersions.length > 2) revisionVersions.shift();
+
+  input.value = '';
+  setReviseStatus('', '');
+  renderVersions();
   copyToClipboard(clean);
 }
 
@@ -315,13 +449,14 @@ async function runGenerate(type: 'answer' | 'coverLetter'): Promise<void> {
   const myReqId = ++reqCounter;
   pendingReqId = myReqId;
 
-  const active     = getActiveEntry();
-  const question   = ($('question-input') as HTMLTextAreaElement).value.trim();
-  const resultArea = $('result-area');
-  const resultSec  = $('result-section');
+  const active      = getActiveEntry();
+  const question    = ($('question-input') as HTMLTextAreaElement).value.trim();
+  const versionsList = $('versions-list');
+  const resultSec   = $('result-section');
 
   resultSec.classList.remove('hidden');
-  resultArea.innerHTML = '<span class="loading-text">Generating…</span>';
+  $('revise-row').classList.add('hidden'); // no answer to revise until this generation lands
+  versionsList.innerHTML = '<span class="loading-text">Generating…</span>';
 
   let response: any;
   if (type === 'answer') {
@@ -346,7 +481,7 @@ async function runGenerate(type: 'answer' | 'coverLetter'): Promise<void> {
   pendingReqId = null;
 
   if (!response) {
-    resultArea.textContent = 'No response — check your API key';
+    versionsList.textContent = 'No response — check your API key';
     return;
   }
 
@@ -355,11 +490,16 @@ async function runGenerate(type: 'answer' | 'coverLetter'): Promise<void> {
     : (response.coverLetter || '');
 
   if (!rawText) {
-    resultArea.textContent = response.error ? errorHtml(response.error) : 'Empty response';
+    versionsList.textContent = response.error ? errorHtml(response.error) : 'Empty response';
     return;
   }
 
-  showResult(rawText);
+  showResult(rawText, {
+    question:       type === 'answer' ? (question || 'General answer') : (question || 'Cover letter for this application'),
+    jobDescription: active?.jobDescription || '',
+    companyName:    active?.company || '',
+    resumeContent:  resumeText,
+  });
 }
 
 // ── Tab switching ─────────────────────────────────────────────────────────────
@@ -514,6 +654,32 @@ function renderFillComplete(filledCount: number, totalCount: number): void {
         ? 'Stored resume PDF attached (file-upload copy)'
         : entry.label;
       chip.innerHTML = checkmarkSvg() + `<span>${esc(labelText)}</span>`;
+
+      // PDF entries have no field to refill and aren't disambiguated the same way,
+      // so they keep the plain chip. Every other filled field got a refillId when
+      // it was originally filled (content.ts) — a few field types don't have one
+      // yet (custom-select/React-Select dropdowns, Workday cascading country/state).
+      if (entry.type !== 'pdf') {
+        // Hover reveals the full label + current value — chips are compact and
+        // grouped, so this is how similar-looking fields get told apart.
+        chip.title = entry.value ? `${entry.label}\n${entry.value}` : entry.label;
+
+        if (entry.id !== undefined) {
+          const refillBtn = document.createElement('button');
+          refillBtn.type = 'button';
+          refillBtn.className = 'fill-chip-refill';
+          refillBtn.textContent = '↻';
+          refillBtn.title = 'Refill this field';
+          refillBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            refillBtn.disabled = true;
+            refillBtn.classList.add('spinning');
+            sendUp('refillField', { id: entry.id });
+          });
+          chip.appendChild(refillBtn);
+        }
+      }
+
       chipsWrap.appendChild(chip);
     });
 
@@ -729,10 +895,11 @@ async function init(): Promise<void> {
   $('generate-answer-btn').addEventListener('click', () => runGenerate('answer'));
   $('cover-letter-btn').addEventListener('click',    () => runGenerate('coverLetter'));
 
-  $('copy-result-btn').addEventListener('click', () => {
-    copyToClipboard($('result-area').textContent || '');
-    flashBtn($('copy-result-btn') as HTMLButtonElement, 'Copied');
+  $('revise-btn').addEventListener('click', () => runRevise());
+  $('revise-input').addEventListener('keydown', (e: KeyboardEvent) => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); runRevise(); }
   });
+
   $('copy-explain-btn').addEventListener('click', () => {
     copyToClipboard($('explain-area').textContent || '');
     flashBtn($('copy-explain-btn') as HTMLButtonElement, 'Copied');
@@ -786,6 +953,23 @@ window.addEventListener('message', (e: MessageEvent) => {
                   : 'Weak match';
       const reason = data.analysis ? data.analysis.split('.')[0].trim() : '';
       showMatchCard(data.percentage, label, reason, data.analysis || '');
+    }
+    return;
+  }
+
+  if (action === 'showCoverLetterFallback') {
+    // Auto-fill hit an upload-only cover letter field it couldn't safely attach
+    // a .txt to (accept filter rejected it) — same Result/versions panel a user
+    // gets from "Write cover letter", so the generated text is there to copy.
+    const d = data as { text: string; jobDescription?: string; companyName?: string };
+    if (d?.text) {
+      showResult(d.text, {
+        question:       'Cover letter for this application',
+        jobDescription: d.jobDescription || '',
+        companyName:    d.companyName || '',
+        resumeContent:  resumeText,
+      });
+      switchTab('workspace');
     }
     return;
   }

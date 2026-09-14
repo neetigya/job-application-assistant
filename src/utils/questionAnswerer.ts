@@ -40,6 +40,12 @@ export function detectQuestionType(label: string, hint: string = ''): DetectedQu
   return { type: 'unknown', shouldTryAI: false };
 }
 
+// Normalize question text for duplicate matching (Q&A bank import/export dedup,
+// Collected Input pending/active matching). Shared so all three stay consistent.
+export function normalizeQuestion(q: string): string {
+  return q.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
 // Returns true if a text/textarea field looks like an open-ended question worth trying AI on
 export function isLikelyOpenQuestion(label: string, hint: string = '', fieldType: string = 'text'): boolean {
   if (fieldType === 'textarea') {

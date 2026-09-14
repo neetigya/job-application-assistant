@@ -4,15 +4,42 @@ import { JobData, FieldLogEntry, FormLogEntry } from '../types/resume';
 import { logger } from '../utils/logger';
 import { isDev, getDevConfig } from '../config/devMode';
 import { initSelectionToolbar } from './selectionToolbar';
-import { initSidebarHost } from './sidebarHost';
-import { initFieldFixOverlay, registerAiField, updateFieldStatus, verifyFieldWrite } from './fieldFixOverlay';
+import { initSidebarHost, postToSidebar } from './sidebarHost';
+import { initFieldFixOverlay, registerAiField, updateFieldStatus, verifyFieldWrite, triggerRegenerate } from './fieldFixOverlay';
 import { isWorkdayPage, activateNestedWorkdaySelect } from './workday';
+import { captureAnswer } from './collectedInput';
 
 interface FillResult {
   fields: FieldLogEntry[];
   jobTitle: string;
   company: string;
   boardType: string;
+}
+
+// ── Per-field Refill registry ─────────────────────────────────────────────────
+// Lets the sidebar re-run just ONE field's fill logic on demand (e.g. after the
+// site's own autofill silently clobbers a field JAE already filled — see
+// refillField below). Not gated on any clobber detection — purely user-triggered.
+type RefillTarget =
+  | { kind: 'ai-text'; aiFieldId: number }
+  | { kind: 'pattern-text'; el: HTMLInputElement | HTMLTextAreaElement }
+  | { kind: 'select'; el: HTMLSelectElement }
+  | { kind: 'radio-group'; name: string }
+  | { kind: 'button-group'; container: HTMLElement };
+
+const refillRegistry = new Map<number, RefillTarget>();
+// Non-AI refill targets count DOWN from -1 so their ids can never collide with
+// fieldFixOverlay's own (always-positive, starting at 1) AI-field ids — those are
+// reused directly as refill ids for 'ai-text' targets (see fillOpenEndedWithAI),
+// which keeps the sidebar's one "id" per chip consistent with the id
+// fieldFixOverlay already emits on field_update (regenerate via the on-page icon)
+// without changing that existing flow at all.
+let nextNonAiRefillId = -1;
+
+function registerNonAiRefillTarget(target: Exclude<RefillTarget, { kind: 'ai-text' }>): number {
+  const id = nextNonAiRefillId--;
+  refillRegistry.set(id, target);
+  return id;
 }
 
 // ── Fill progress streaming to sidebarHost ────────────────────────────────────
@@ -852,14 +879,19 @@ function getKnownFieldValue(hint: string, resumeData: any): { keywords: string[]
 }
 
 // Fill native <select> elements using the known-field registry plus resume data.
-function fillSelectElements(resumeData: any): FieldLogEntry[] {
+// `only`: scopes this to a single Refill of one <select> (see refillField), and
+// forces the write even if the select already has a value — the whole point of a
+// manual refill is overriding whatever the site's own autofill left behind. The
+// page-wide pass (only omitted) keeps its original "don't overwrite" behavior.
+function fillSelectElements(resumeData: any, only?: HTMLSelectElement): FieldLogEntry[] {
   const logs: FieldLogEntry[] = [];
-  const selects = document.querySelectorAll<HTMLSelectElement>('select');
+  const selects = only ? [only] : Array.from(document.querySelectorAll<HTMLSelectElement>('select'));
+  const forced = !!only;
 
   selects.forEach(select => {
     if (select.disabled) return;
-    // Skip selects already set to a non-placeholder option
-    if (select.value.trim()) return;
+    // Skip selects already set to a non-placeholder option — not for a forced Refill
+    if (!forced && select.value.trim()) return;
     const hint = getFieldHint(select);
     const label = getFieldLabel(select);
 
@@ -879,7 +911,9 @@ function fillSelectElements(resumeData: any): FieldLogEntry[] {
       select.value = matchingOption.value;
       select.dispatchEvent(new Event('change', { bubbles: true }));
       logger.debug(`✓ Select "${label}" (${known.label}) → "${matchingOption.text}"`);
-      logs.push({ fieldName: select.name, fieldType: 'select', fieldLabel: label, fieldHint: hint.slice(0, 120), filled: true, value: matchingOption.text, reason: null });
+      const fieldLog: FieldLogEntry = { fieldName: select.name, fieldType: 'select', fieldLabel: label, fieldHint: hint.slice(0, 120), filled: true, value: matchingOption.text, reason: null };
+      if (!forced) fieldLog.refillId = registerNonAiRefillTarget({ kind: 'select', el: select });
+      logs.push(fieldLog);
     } else {
       logs.push({ fieldName: select.name, fieldType: 'select', fieldLabel: label, fieldHint: hint.slice(0, 120), filled: false, value: null, reason: `No option matched [${known.keywords.join(', ')}] for ${known.label}` });
     }
@@ -939,21 +973,81 @@ function getFieldHint(el: HTMLElement): string {
     if (v) parts.push(v);
   }
 
-  // Walk up ancestors but ONLY grab <label> child elements — never raw textContent.
-  // Raw textContent causes false positives when a container holds all field names.
+  // Walk up ancestors, but at each level only look at siblings immediately adjacent to
+  // el's own branch — never the first <label> anywhere in that ancestor's subtree. A
+  // shared ancestor (flat form, fieldset with no per-field wrapper div) can hold many
+  // fields' labels; grabbing the first one in document order silently attaches a
+  // DIFFERENT question's label to this field (confirmed live: a "why are you a good
+  // fit" textarea picked up a sibling "how did you hear about us" label this way).
+  let branch: Element = el;
   let ancestor = el.parentElement;
   for (let i = 0; i < 4 && ancestor; i++) {
-    for (const child of Array.from(ancestor.children)) {
-      if (child.tagName === 'LABEL' && child !== parentLabel) {
-        const t = child.textContent?.trim();
-        if (t) parts.push(t);
-        break;
-      }
+    const found = nearestSiblingLabel(branch, parentLabel);
+    if (found) {
+      const t = found.textContent?.trim();
+      if (t) parts.push(t);
     }
+    branch = ancestor;
     ancestor = ancestor.parentElement;
   }
 
   return parts.join(' ').toLowerCase().replace(/[*:]/g, ' ');
+}
+
+// How deep to look INSIDE a single sibling for a wrapped label (e.g. a label-wrapper
+// div sitting next to an input-wrapper div). Bounded on purpose: this is depth into
+// one sibling, never breadth across a shared ancestor's whole subtree — that breadth
+// is exactly what caused the original "grabbed a distant/wrong label" bug.
+const SIBLING_LABEL_SEARCH_DEPTH = 2;
+
+// Looks for exactly one <label> within `root` (root included), up to `maxDepth`
+// levels deep. Returns null on zero OR more than one match — an ambiguous sibling
+// (e.g. one that itself wraps several fields' worth of labels) is treated as "no
+// answer" rather than guessing which one belongs to `branch`.
+function findSoleLabel(root: Element, maxDepth: number): Element | null {
+  if (root.tagName === 'LABEL') return root;
+  if (maxDepth <= 0) return null;
+  // A sibling that itself contains a form control is almost certainly a DIFFERENT
+  // field's wrapper (e.g. a sibling question block reached via the outer ancestor
+  // walk, not a label-only wrapper paired with ours) — never descend into it. Without
+  // this, the ancestor walk in getFieldHint/getFieldLabel can hop up to a shared
+  // grandparent and confidently "find" a neighboring field's unambiguous label,
+  // reintroducing the original cross-field bug through a different door (caught live
+  // by a fixture with two adjacent fully-wrapped fields before this guard existed).
+  if (root.querySelector('input, textarea, select, button')) return null;
+  let found: Element | null = null;
+  for (const child of Array.from(root.children)) {
+    const inChild = findSoleLabel(child, maxDepth - 1);
+    if (inChild) {
+      if (found && found !== inChild) return null; // more than one candidate — bail
+      found = inChild;
+    }
+  }
+  return found;
+}
+
+// Finds the label belonging to `branch`: checks whether a sibling immediately
+// adjacent to it (preceding first, then following) IS a label, or unambiguously
+// WRAPS one within a small bounded depth (a wrapper div around just the label,
+// sitting next to an equally-wrapped input — e.g. `<div class="label-wrap"><label/>
+// </div><div class="input-wrap"><input/></div>`). Never searches beyond the sibling
+// itself, so a large shared ancestor holding many fields' labels still can't leak
+// across — only the label immediately next to THIS field is ever considered, and an
+// ambiguous sibling (more than one label inside it) is skipped rather than guessed.
+function nearestSiblingLabel(branch: Element, exclude?: Element | null): Element | null {
+  let sib: Element | null = branch.previousElementSibling;
+  while (sib) {
+    const found = findSoleLabel(sib, SIBLING_LABEL_SEARCH_DEPTH);
+    if (found && found !== exclude) return found;
+    sib = sib.previousElementSibling;
+  }
+  sib = branch.nextElementSibling;
+  while (sib) {
+    const found = findSoleLabel(sib, SIBLING_LABEL_SEARCH_DEPTH);
+    if (found && found !== exclude) return found;
+    sib = sib.nextElementSibling;
+  }
+  return null;
 }
 
 function getFieldLabel(el: HTMLElement): string {
@@ -964,29 +1058,28 @@ function getFieldLabel(el: HTMLElement): string {
   }
   const ariaLabel = el.getAttribute('aria-label');
   if (ariaLabel) return ariaLabel;
-  // Walk up ancestors to find a label element
+  // Walk up ancestors, checking only siblings adjacent to el's own branch at each
+  // level (see getFieldHint/nearestSiblingLabel) rather than the first <label>
+  // anywhere in the whole subtree.
+  let branch: Element = el;
   let ancestor = el.parentElement;
   for (let i = 0; i < 4 && ancestor; i++) {
-    const label = ancestor.querySelector('label');
+    const label = nearestSiblingLabel(branch);
     if (label?.textContent?.trim()) return label.textContent.trim();
+    branch = ancestor;
     ancestor = ancestor.parentElement;
   }
   return el.getAttribute('placeholder') || '';
 }
 
-// Fill form fields based on form type detected
-function fillApplicationForm(resumeData: any): FillResult {
-  const emptyResult: FillResult = { fields: [], jobTitle: '', company: '', boardType: detectBoardType(window.location.href) };
-  const p = resumeData?.personal;
-  if (!p) {
-    showFillNotification(0, 0, 'No resume data — save your resume in settings first.');
-    return emptyResult;
-  }
-
+// Extracted so a single-field Refill can build the exact same pattern-matching
+// rules fresh from current resume data, without re-running the whole form pass.
+function buildFieldMappings(resumeData: any): Array<{ patterns: RegExp; value: string; label: string }> {
+  const p = resumeData.personal;
   const loc = typeof p.location === 'object' ? p.location : { city: '', state: '', country: '', addressLine1: '', zipCode: '' };
   const fullName = `${p.firstName} ${p.lastName}`.trim();
 
-  const mappings: Array<{ patterns: RegExp; value: string; label: string }> = [
+  return [
     { patterns: /first.?name|given.?name|fname/,                value: p.firstName,   label: 'First Name' },
     { patterns: /last.?name|family.?name|surname|lname/,         value: p.lastName,    label: 'Last Name' },
     // Negative lookahead excludes third-party-name questions ("please provide their
@@ -1019,6 +1112,69 @@ function fillApplicationForm(resumeData: any): FillResult {
     { patterns: /\bavailability\b/,                               value: resumeData.commonQuestions?.availableStartDate || resumeData.commonQuestions?.noticePeriod || '', label: 'Availability' },
     { patterns: /summary|about.?you|profile|objective/,          value: resumeData.profileSummary || '',             label: 'Profile Summary' },
   ];
+}
+
+// Runs `mappings` against one text/textarea field and applies the first match.
+// Shared by fillApplicationForm's page-wide pass and refillPatternTextField's
+// single-field Refill — same rule set, same write path, just scoped differently.
+function matchPatternField(
+  input: HTMLInputElement | HTMLTextAreaElement,
+  mappings: Array<{ patterns: RegExp; value: string; label: string }>
+): FieldLogEntry {
+  const hint = getFieldHint(input);
+  const fieldLog: FieldLogEntry = {
+    fieldName: (input as any).name || input.id || '',
+    fieldType: (input as HTMLInputElement).type || input.tagName.toLowerCase(),
+    fieldLabel: getFieldLabel(input),
+    fieldHint: input.placeholder || '',
+    filled: false,
+    value: null,
+    reason: null,
+  };
+
+  for (const { patterns, value, label } of mappings) {
+    if (patterns.test(hint)) {
+      if (!value) {
+        fieldLog.reason = `Pattern matched "${label}" but no value in resume`;
+        logger.debug(`✗ No value — matched "${label}" — hint: "${hint.slice(0, 80)}"`);
+        return fieldLog;
+      }
+      applyValueToField(input, value);
+      fieldLog.filled = true;
+      fieldLog.value = value;
+      logger.debug(`✓ Filled "${label}" — hint: "${hint.slice(0, 80)}"`);
+      return fieldLog;
+    }
+  }
+
+  fieldLog.reason = 'No matching pattern';
+  logger.debug(`✗ No match — hint: "${hint.slice(0, 120)}"`);
+  return fieldLog;
+}
+
+// Single-field Refill for a pattern-matched (non-AI) text/textarea field — fetches
+// current resume data fresh (mirrors the "jae_fill_triggered" handler below) rather
+// than trusting a snapshot taken at the original fill time.
+async function refillPatternTextField(el: HTMLInputElement | HTMLTextAreaElement): Promise<FieldLogEntry | null> {
+  const resumeData = await getStoredResumeData();
+  if (!resumeData?.personal) return null;
+  return matchPatternField(el, buildFieldMappings(resumeData));
+}
+
+function getStoredResumeData(): Promise<any> {
+  return new Promise(resolve => chrome.storage.local.get(['resume'], (r: any) => resolve((r as any).resume || null)));
+}
+
+// Fill form fields based on form type detected
+function fillApplicationForm(resumeData: any): FillResult {
+  const emptyResult: FillResult = { fields: [], jobTitle: '', company: '', boardType: detectBoardType(window.location.href) };
+  const p = resumeData?.personal;
+  if (!p) {
+    showFillNotification(0, 0, 'No resume data — save your resume in settings first.');
+    return emptyResult;
+  }
+
+  const mappings = buildFieldMappings(resumeData);
 
   const inputs = document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
     'input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=checkbox]):not([type=radio]):not([type=file]):not([type=search]), textarea'
@@ -1056,7 +1212,9 @@ function fillApplicationForm(resumeData: any): FillResult {
     }
 
     // On Workday, skip country/state — these are cascading dropdowns that trigger
-    // API calls using the text value as an internal ID, crashing the form when wrong
+    // API calls using the text value as an internal ID, crashing the form when wrong.
+    // Never filled to begin with, so there's nothing for Refill to target either —
+    // excluded by construction, not by a special case in the refill dispatcher.
     if (onWorkday && /\bcountry\b|\bstate\b|\bprovince\b/.test(hint)) {
       logger.debug(`Skipping Workday cascading dropdown — hint: "${hint.slice(0, 60)}"`);
       return;
@@ -1067,40 +1225,11 @@ function fillApplicationForm(resumeData: any): FillResult {
       return;
     }
 
-    const fieldLog: FieldLogEntry = {
-      fieldName: (input as any).name || input.id || '',
-      fieldType: (input as HTMLInputElement).type || input.tagName.toLowerCase(),
-      fieldLabel: getFieldLabel(input),
-      fieldHint: input.placeholder || '',
-      filled: false,
-      value: null,
-      reason: null,
-    };
-
-    let matched = false;
-    for (const { patterns, value, label } of mappings) {
-      if (patterns.test(hint)) {
-        if (!value) {
-          fieldLog.reason = `Pattern matched "${label}" but no value in resume`;
-          matched = true; // field was identified, just no data
-          logger.debug(`✗ No value — matched "${label}" — hint: "${hint.slice(0, 80)}"`);
-          break;
-        }
-        applyValueToField(input, value);
-        filledCount++;
-        matched = true;
-        fieldLog.filled = true;
-        fieldLog.value = value;
-        logger.debug(`✓ Filled "${label}" — hint: "${hint.slice(0, 80)}"`);
-        break;
-      }
+    const fieldLog = matchPatternField(input, mappings);
+    if (fieldLog.filled) {
+      filledCount++;
+      fieldLog.refillId = registerNonAiRefillTarget({ kind: 'pattern-text', el: input });
     }
-
-    if (!matched) {
-      fieldLog.reason = 'No matching pattern';
-      logger.debug(`✗ No match — hint: "${hint.slice(0, 120)}"`);
-    }
-
     fieldLogs.push(fieldLog);
 
     if (inDevMode && devConfig?.showDetectionSignals) {
@@ -1162,12 +1291,15 @@ function getRadioGroupHint(radio: HTMLInputElement): string {
   return radio.name.toLowerCase();
 }
 
+// `onlyGroupName`: scopes this to a single Refill of one radio group (see
+// refillField) — same selection logic, just restricted to one group's radios.
 async function fillRadioGroups(
   resumeData: any,
   resumeContent: string,
   jobDescription: string,
   companyName: string,
-  smsConsentPref: 'yes' | 'no'
+  smsConsentPref: 'yes' | 'no',
+  onlyGroupName?: string
 ): Promise<FieldLogEntry[]> {
   const radioInputs = document.querySelectorAll<HTMLInputElement>('input[type="radio"]');
   const groups = new Map<string, HTMLInputElement[]>();
@@ -1176,6 +1308,7 @@ async function fillRadioGroups(
   radioInputs.forEach(radio => {
     const name = radio.name || '';
     if (!name) return;
+    if (onlyGroupName && name !== onlyGroupName) return;
     if (!groups.has(name)) groups.set(name, []);
     groups.get(name)!.push(radio);
   });
@@ -1263,7 +1396,7 @@ async function fillRadioGroups(
       if (labelEl) labelEl.click();
       else target.dispatchEvent(new Event('click', { bubbles: true }));
       logger.debug(`✓ Radio "${groupName}" → "${matchedValue}" (hint: "${hint.slice(0, 60)}")`);
-      logs.push({
+      const fieldLog: FieldLogEntry = {
         fieldName: groupName,
         fieldType: 'radio',
         fieldLabel: label,
@@ -1272,7 +1405,9 @@ async function fillRadioGroups(
         value: matchedValue,
         reason: matchedReason,
         generatedByAI: isAiAnswer,
-      });
+      };
+      if (!onlyGroupName) fieldLog.refillId = registerNonAiRefillTarget({ kind: 'radio-group', name: groupName });
+      logs.push(fieldLog);
       // Attach the "learn from a manual override" listener AFTER our own synthetic
       // events above have already fired, so it only fires on real user interaction.
       if (isSmsConsent) watchSmsConsentRadios(radios);
@@ -1311,19 +1446,23 @@ function getButtonGroupContextHint(container: HTMLElement): string {
   return '';
 }
 
+// `onlyContainer`: scopes this to a single Refill of one button group (see
+// refillField) — same yes/no detection and click logic, just restricted to the
+// buttons inside one container instead of the whole page.
 async function fillButtonGroups(
   resumeData: any,
   resumeContent: string,
   jobDescription: string,
   companyName: string,
-  smsConsentPref: 'yes' | 'no'
+  smsConsentPref: 'yes' | 'no',
+  onlyContainer?: HTMLElement
 ): Promise<FieldLogEntry[]> {
   const logs: FieldLogEntry[] = [];
   const visited = new Set<Element>();
 
-  const allButtons = Array.from(document.querySelectorAll<HTMLElement>(
-    'button, [role="button"]'
-  ));
+  const allButtons = onlyContainer
+    ? Array.from(onlyContainer.querySelectorAll<HTMLElement>('button, [role="button"]'))
+    : Array.from(document.querySelectorAll<HTMLElement>('button, [role="button"]'));
 
   for (const btn of allButtons) {
     if (visited.has(btn)) continue;
@@ -1378,6 +1517,7 @@ async function fillButtonGroups(
     if (btnToClick && !(btnToClick as HTMLButtonElement).disabled) {
       btnToClick.click();
       logger.debug(`✓ Button group "${hint.slice(0, 60)}" → "${target}"`);
+      const buttonGroupRefillId = onlyContainer ? undefined : registerNonAiRefillTarget({ kind: 'button-group', container: parent });
       logs.push({
         fieldName: hint.slice(0, 50),
         fieldType: 'button-group',
@@ -1386,6 +1526,7 @@ async function fillButtonGroups(
         filled: true,
         value: target,
         reason: matchedReason,
+        refillId: buttonGroupRefillId,
         generatedByAI: matchedReason === 'Generated by Claude (yes_no)',
       });
       // Attach the "learn from a manual override" listener AFTER the click above,
@@ -1708,6 +1849,10 @@ async function fillOpenEndedWithAI(
         aiResponse.answer,
         'filled'
       );
+      // Reuse fieldId directly as the refill id — keeps it identical to the id
+      // fieldFixOverlay already emits on field_update (regenerate via the on-page
+      // icon), so the sidebar's one "id" per chip works for both entry points.
+      refillRegistry.set(fieldId, { kind: 'ai-text', aiFieldId: fieldId });
     }
 
     emitFillProgress({ type: 'field', id: fieldId, filled: true, label: label.slice(0, 60), value: aiResponse.answer.slice(0, 60), ai: true });
@@ -1784,6 +1929,9 @@ function isInCoverLetterSection(el: Element): boolean {
 }
 
 // Find the "Enter manually" button that belongs to the Cover Letter section.
+// Text-match only ("enter manually") — this is also what keeps Dropbox/Google
+// Drive categorically out of reach: those buttons never match this pattern, so
+// there is no code path in this file that can click them.
 function findCoverLetterEnterManuallyButton(): HTMLElement | null {
   const buttons = Array.from(document.querySelectorAll<HTMLElement>(
     'button, [role="button"], a'
@@ -1794,31 +1942,153 @@ function findCoverLetterEnterManuallyButton(): HTMLElement | null {
   return buttons.find(isInCoverLetterSection) || null;
 }
 
+// A visible, empty, not-yet-filled textarea that belongs to the Cover Letter
+// section (e.g. Workable's always-visible "Cover letter (Optional)" box).
+function findVisibleEmptyCoverLetterTextarea(): HTMLTextAreaElement | null {
+  return Array.from(document.querySelectorAll<HTMLTextAreaElement>('textarea')).find(t => {
+    if (t.value.trim() || t.disabled || t.readOnly) return false;
+    const r = t.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    return isInCoverLetterSection(t);
+  }) || null;
+}
+
+// The file input belonging to the Cover Letter section (e.g. Ashby's upload-only
+// "Upload File" control). Never involves clicking anything — same as
+// injectResumePDF, the file is attached directly via the input's .files setter.
+function findCoverLetterFileInput(): HTMLInputElement | null {
+  return Array.from(document.querySelectorAll<HTMLInputElement>('input[type="file"]'))
+    .find(isInCoverLetterSection) || null;
+}
+
+// Small poll helper — no generic wait/retry utility exists elsewhere in this
+// codebase (checked); this replaces what would otherwise be a fixed sleep for
+// case 2's post-click textarea reveal, which this codebase has a history of
+// getting wrong with fixed timings.
+async function waitForCondition<T>(
+  check: () => T | null | undefined,
+  { timeoutMs = 3000, intervalMs = 100 }: { timeoutMs?: number; intervalMs?: number } = {}
+): Promise<T | null> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const result = check();
+    if (result) return result;
+    await new Promise(r => setTimeout(r, intervalMs));
+  }
+  return check() ?? null;
+}
+
+// Whether a .txt file would be accepted by this file input, per its `accept`
+// attribute or (if that's absent/unhelpful) nearby "Accepted file types" text.
+// Absence of any signal either way is treated as "not clearly rejected" — only a
+// signal that positively excludes .txt blocks the attach.
+function txtFileAccepted(input: HTMLInputElement): boolean {
+  const accept = (input.accept || '').trim().toLowerCase();
+  if (accept) {
+    const tokens = accept.split(',').map(s => s.trim());
+    return tokens.some(t => t === '.txt' || t === 'text/plain' || t === 'text/*' || t === '*/*' || t === '*');
+  }
+  let ancestor: Element | null = input.parentElement;
+  for (let depth = 0; depth < 8 && ancestor && ancestor !== document.body; depth++) {
+    const m = (ancestor.textContent || '').match(/accepted file types?:?\s*([^\n]{0,120})/i);
+    if (m) return /\btxt\b/i.test(m[0]);
+    ancestor = ancestor.parentElement;
+  }
+  return true;
+}
+
+// Package the cover letter as plain .txt and attach it the same way
+// injectResumePDF attaches the stored resume: a File wrapped through
+// DataTransfer, assigned to input.files, with change/input events fired so the
+// page's own React/Vue state picks it up.
+function attachCoverLetterTxt(input: HTMLInputElement, text: string, company: string): boolean {
+  try {
+    const filename = `Cover Letter${company ? ' - ' + company : ''}.txt`;
+    const file = new File([new Blob([text], { type: 'text/plain' })], filename, { type: 'text/plain' });
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    input.files = dt.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    input.dispatchEvent(new Event('input',  { bubbles: true }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Fills the cover letter following a strict priority ladder, taking the first
+// shape that applies — detected by DOM shape / button text, never by hostname,
+// so an unseen ATS with the same shape is still covered:
+//   1. a visible textarea already on the page (Workable)
+//   2. a manual-entry trigger that reveals one (Greenhouse "Enter manually")
+//   3. upload-only — generate + attach a .txt file (Ashby), or if .txt is
+//      clearly not accepted, leave it unfilled and surface it as needing
+//      attention with the text left copyable from the Workspace tab.
 async function fillCoverLetterField(
   result: FillResult,
   resumeContent: string,
   jobDescription: string
 ): Promise<void> {
-  const btn = findCoverLetterEnterManuallyButton();
-  if (!btn) return;
+  // Priority 1: already-visible textarea. In the common case fillOpenEndedWithAI
+  // (which runs earlier in runFill) has already filled this via its generic
+  // open-question pass, so this most often finds nothing — that's the "no change
+  // to current behavior" case. This is a safety net for phrasing it doesn't
+  // recognize, using the dedicated cover-letter generator instead of the generic
+  // Q&A one.
+  let ta = findVisibleEmptyCoverLetterTextarea();
 
-  // Snapshot which textareas exist before clicking
-  const beforeSet = new Set(Array.from(document.querySelectorAll('textarea')));
-
-  btn.click();
-  await new Promise(r => setTimeout(r, 900));
-
-  // Prefer a newly-inserted empty textarea; fall back to any visible empty one
-  const allTextareas = Array.from(document.querySelectorAll<HTMLTextAreaElement>('textarea'));
-  let ta = allTextareas.find(t => !beforeSet.has(t) && !t.value.trim());
   if (!ta) {
-    ta = allTextareas.find(t => {
-      if (t.value.trim() || t.disabled || t.readOnly) return false;
-      const r = t.getBoundingClientRect();
-      return r.width > 0 && r.height > 0;
-    });
+    // Priority 2: a manual-entry trigger reveals one.
+    const btn = findCoverLetterEnterManuallyButton();
+    if (btn) {
+      const beforeSet = new Set(Array.from(document.querySelectorAll('textarea')));
+      btn.click();
+      ta = await waitForCondition(() => {
+        const areas = Array.from(document.querySelectorAll<HTMLTextAreaElement>('textarea'));
+        return (
+          areas.find(t => !beforeSet.has(t) && !t.value.trim()) ||
+          areas.find(t => {
+            if (t.value.trim() || t.disabled || t.readOnly) return false;
+            const r = t.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          }) ||
+          null
+        );
+      });
+    }
   }
-  if (!ta) return;
+
+  if (ta) {
+    emitFillProgress({ type: 'ai_thinking', label: 'Cover Letter' });
+    const coverLetter = await requestCoverLetterGeneration(
+      resumeContent, jobDescription, result.company, result.jobTitle
+    );
+    if (!coverLetter) {
+      emitFillProgress({ type: 'field', filled: false, label: 'Cover Letter', value: 'Generation failed' });
+      return;
+    }
+
+    applyValueToField(ta, coverLetter);
+    emitFillProgress({ type: 'field', filled: true, label: 'Cover Letter', value: 'Generated', ai: true });
+
+    result.fields.push({
+      fieldName: 'cover_letter',
+      fieldType: 'textarea',
+      fieldLabel: 'Cover Letter',
+      fieldHint: '',
+      filled: true,
+      value: coverLetter.slice(0, 80) + '...',
+      reason: 'AI-generated cover letter',
+      generatedByAI: true,
+      confidence: 85,
+    });
+    return;
+  }
+
+  // Priority 3: upload-only. No cover letter field at all on this page if there's
+  // no file input either — nothing to do.
+  const fileInput = findCoverLetterFileInput();
+  if (!fileInput) return;
 
   emitFillProgress({ type: 'ai_thinking', label: 'Cover Letter' });
   const coverLetter = await requestCoverLetterGeneration(
@@ -1829,19 +2099,42 @@ async function fillCoverLetterField(
     return;
   }
 
-  applyValueToField(ta, coverLetter);
-  emitFillProgress({ type: 'field', filled: true, label: 'Cover Letter', value: 'Generated', ai: true });
+  if (!txtFileAccepted(fileInput)) {
+    emitFillProgress({ type: 'field', filled: false, label: 'Cover Letter', value: 'Needs manual upload — .txt not accepted' });
+    result.fields.push({
+      fieldName: 'cover_letter',
+      fieldType: 'file',
+      fieldLabel: 'Cover Letter',
+      fieldHint: '',
+      filled: false,
+      value: null,
+      reason: 'This site only accepts specific file formats for the cover letter upload, and plain text isn’t one of them. The generated letter is available to copy from the Workspace tab.',
+    });
+    // Same reason the generated text is still surfaced: the user needs a way to
+    // get it, since we deliberately did not attach a file the site will reject.
+    postToSidebar('showCoverLetterFallback', {
+      text: coverLetter,
+      jobDescription,
+      companyName: result.company,
+    });
+    return;
+  }
 
+  const attached = attachCoverLetterTxt(fileInput, coverLetter, result.company);
+  emitFillProgress({
+    type: 'field', filled: attached, label: 'Cover Letter',
+    value: attached ? 'Generated & attached (.txt)' : 'Attach failed',
+  });
   result.fields.push({
     fieldName: 'cover_letter',
-    fieldType: 'textarea',
+    fieldType: 'file',
     fieldLabel: 'Cover Letter',
     fieldHint: '',
-    filled: true,
-    value: coverLetter.slice(0, 80) + '...',
-    reason: 'AI-generated cover letter',
+    filled: attached,
+    value: attached ? coverLetter.slice(0, 80) + '...' : null,
+    reason: attached ? 'AI-generated cover letter, attached as .txt' : 'Failed to attach generated cover letter',
     generatedByAI: true,
-    confidence: 85,
+    confidence: attached ? 80 : 0,
   });
 }
 
@@ -1929,6 +2222,53 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 // we write anything else on top of it.
 const RESUME_AUTOFILL_SETTLE_MS = 1500;
 
+// Scans for text/textarea fields still empty after the ENTIRE fill pipeline has
+// run, and attaches a Collected Input capture listener to each — this is what
+// catches a genuine needs_input field the user then fills in themselves. Must run
+// at the end of runFill(), after every fill step (including the AI pass): a field
+// still empty right after the sync pass isn't necessarily staying empty, since
+// fillOpenEndedWithAI may fill it moments later — attaching here instead of at
+// each pass's own site avoids mistaking our own later AI write for a user edit.
+function registerManualCaptureCandidates(): void {
+  const candidates = document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+    'textarea, input[type="text"]:not([aria-hidden="true"]), input:not([type]):not([aria-hidden="true"])'
+  );
+
+  for (const el of Array.from(candidates)) {
+    if (el.value.trim() || (el as HTMLInputElement).readOnly || el.disabled) continue;
+    if (el.dataset.jaeManualCaptureWatched) continue;
+    if (/recaptcha|g-recaptcha|captcha/.test(el.name + el.id)) continue;
+    if (isInCoverLetterSection(el)) continue;
+
+    const isInputEl = el instanceof HTMLInputElement;
+    const selectContainer = isInputEl ? findCustomSelectContainer(el as HTMLInputElement) : null;
+    if (selectContainer !== null) continue; // custom-select inputs resolve via click, not typed capture
+
+    const fieldType = el instanceof HTMLTextAreaElement ? 'textarea' : 'text';
+    const richHint = getFieldHint(el);
+
+    // Same "is this actually a question" gate fillOpenEndedWithAI uses when
+    // deciding whether to try AI on a field — reused here so we only attach
+    // listeners to fields JAE actually identified as questions, not every blank
+    // text input on the page (search boxes, promo codes, etc.).
+    if (!isLikelyOpenQuestion(richHint, '', fieldType)) continue;
+    if (!detectQuestionType(richHint, '').shouldTryAI) continue;
+
+    const label = getFieldLabel(el) || el.placeholder || richHint.split(' ').slice(0, 8).join(' ');
+    if (!label) continue;
+
+    el.dataset.jaeManualCaptureWatched = '1';
+    // isTrusted (a base Event property, not FocusEvent-specific) excludes a page
+    // script synthesizing its own blur — same rationale as fieldFixOverlay.ts's
+    // onFocusOut — from being misread as the user typing.
+    el.addEventListener('blur', (e: Event) => {
+      if (!e.isTrusted) return;
+      const value = el.value.trim();
+      if (value) void captureAnswer(label, value, 'manual');
+    });
+  }
+}
+
 async function runFill(
   resumeData: any,
   resumeText: string,
@@ -1968,7 +2308,7 @@ async function runFill(
     for (const f of result.fields) {
       if (f.filled) {
         emitFillProgress({
-          type: 'field', filled: true,
+          type: 'field', filled: true, id: f.refillId,
           label: f.fieldLabel || f.fieldName || 'Field',
           value: String(f.value || '').slice(0, 60),
         });
@@ -1984,6 +2324,8 @@ async function runFill(
     }
 
     await fillCoverLetterField(result, resumeText, jobDescription);
+
+    registerManualCaptureCandidates();
 
     const filled = result.fields.filter(f => f.filled).length;
     const total  = result.fields.length;
@@ -2036,12 +2378,88 @@ window.addEventListener('jae_reupload_triggered', () => {
   });
 });
 
+// Triggered by sidebarHost when the user clicks a single field's Refill button on
+// its chip in the Fill Progress tab. Re-runs ONLY that field's own fill logic —
+// no PDF re-attach, no other field, no cover letter regeneration — and reports the
+// result back through the existing field_update progress event, which already
+// knows how to patch one chip's value/status without a full re-render trigger.
+window.addEventListener('jae_refill_triggered', (e: Event) => {
+  const id = (e as CustomEvent).detail?.id;
+  if (typeof id !== 'number') return;
+  void refillField(id);
+});
+
+async function refillField(id: number): Promise<void> {
+  const target = refillRegistry.get(id);
+  if (!target) {
+    emitFillProgress({ type: 'field_update', id, status: 'unconfirmed', reason: 'Refill target no longer available on this page' });
+    return;
+  }
+
+  if (target.kind === 'ai-text') {
+    const ok = await triggerRegenerate(target.aiFieldId);
+    // On success, fieldFixOverlay's own onRewritten callback (wired at the bottom
+    // of this file) already emits the field_update progress event — nothing
+    // further to do here. Only report the "field is gone" failure ourselves.
+    if (!ok) {
+      emitFillProgress({ type: 'field_update', id, status: 'unconfirmed', reason: 'Could not regenerate — field no longer on page' });
+    }
+    return;
+  }
+
+  if (
+    (target.kind === 'select' && !document.contains(target.el)) ||
+    (target.kind === 'pattern-text' && !document.contains(target.el)) ||
+    (target.kind === 'button-group' && !document.contains(target.container))
+  ) {
+    emitFillProgress({ type: 'field_update', id, status: 'unconfirmed', reason: 'Field no longer on page' });
+    return;
+  }
+
+  const resumeData = await getStoredResumeData();
+  if (!resumeData?.personal) {
+    emitFillProgress({ type: 'field_update', id, status: 'unconfirmed', reason: 'No resume data — save your resume in settings first' });
+    return;
+  }
+
+  // Mirrors the existing whole-page Refill button's context (see jae_fill_triggered
+  // above): no jobDescription/resumeText snapshot is threaded through today, and
+  // company comes fresh from the page itself via extractJobData().
+  const jobDescription = '';
+  const resumeText = '';
+  const company = extractJobData()?.company || '';
+  const smsConsentPref = await getSmsConsentPref();
+
+  let fieldLog: FieldLogEntry | null = null;
+
+  switch (target.kind) {
+    case 'pattern-text':
+      fieldLog = await refillPatternTextField(target.el);
+      break;
+    case 'select':
+      fieldLog = fillSelectElements(resumeData, target.el)[0] || null;
+      break;
+    case 'radio-group':
+      fieldLog = (await fillRadioGroups(resumeData, resumeText, jobDescription, company, smsConsentPref, target.name))[0] || null;
+      break;
+    case 'button-group':
+      fieldLog = (await fillButtonGroups(resumeData, resumeText, jobDescription, company, smsConsentPref, target.container))[0] || null;
+      break;
+  }
+
+  if (fieldLog?.filled) {
+    emitFillProgress({ type: 'field_update', id, value: String(fieldLog.value || '').slice(0, 60), reason: 'Refilled' });
+  } else {
+    emitFillProgress({ type: 'field_update', id, status: 'unconfirmed', reason: fieldLog?.reason || 'Refill found no match' });
+  }
+}
+
 //logger.info('Content script loaded on', window.location.href);
 
 // Initialise the selection toolbar, field-fix overlay, and sidebar host.
 // All must come after all functions are defined.
 initSelectionToolbar(applyValueToField);
-initFieldFixOverlay(applyValueToField, requestAIAnswer, (id, value, status, source) => {
+initFieldFixOverlay(applyValueToField, requestAIAnswer, (id, value, status, source, meta) => {
   emitFillProgress({
     type: 'field_update',
     id,
@@ -2051,5 +2469,8 @@ initFieldFixOverlay(applyValueToField, requestAIAnswer, (id, value, status, sour
       ? 'May not have saved — check this field'
       : (source === 'regenerate' ? 'Regenerated' : 'Edited manually'),
   });
+  // Any user-driven change to an AI-written answer — typed over it directly, or via
+  // the popup's Regenerate/Write custom — is Collected Input source 'ai-edit'.
+  void captureAnswer(meta.label, value, 'ai-edit');
 });
 initSidebarHost(extractJobData);

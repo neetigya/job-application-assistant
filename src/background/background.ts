@@ -1,16 +1,34 @@
 // Background service worker - handles Claude API calls and data management
 import { JobData } from '../types/resume';
 import { logger } from '../utils/logger';
+import { getModelSettings, supportsAdaptiveThinking, firstTextBlock } from '../utils/models';
 
-const CLAUDE_MODEL        = 'claude-haiku-4-5-20251001'; // parsing, formatting, analysis
-const CLAUDE_ANSWER_MODEL = 'claude-sonnet-4-6';          // answer generation, cover letters
+// chrome.storage.session is trusted-contexts-only by default — content scripts
+// (sidebarHost.ts, selectionToolbar.ts) get "Access to storage is not allowed from
+// this context" without this. The access level is NOT persisted across browser
+// restarts, so this must run every time the service worker starts, not just on
+// install/update — hence top-level, unconditional, no "already ran" guard.
+chrome.storage.session
+  .setAccessLevel({ accessLevel: 'TRUSTED_AND_UNTRUSTED_CONTEXTS' })
+  .catch((err) => console.error('Failed to set session storage access level:', err));
+
+// Resolves the user's configured model for a task category (Settings > AI Model),
+// falling back to the built-in defaults if nothing has been saved yet.
+async function resolveModel(task: 'fast' | 'answer'): Promise<string> {
+  const settings = await getModelSettings();
+  return settings[task];
+}
 
 const HUMAN_RULES = `
 
 Writing rules (follow strictly):
 - Never use em dashes (—) or en dashes (–). Use commas, periods, or parentheses instead.
-- Write naturally and directly, the way a real person speaks. Avoid corporate buzzwords, AI-sounding filler phrases ("I am excited to leverage my passion for..."), and overly formal language.
-- Be specific and confident, not generic. Reference concrete details from the candidate's background.
+- Write naturally and directly, the way a real person speaks. Avoid corporate buzzwords and overly formal language.
+- Never use these words/phrases or close variants of them: "leverage", "passionate about", "thrilled", "excited to leverage", "dynamic", "fast-paced environment", "detail-oriented team player", "cutting-edge", "synergy", "utilize" (say "use"), "furthermore", "in today's [anything]", "I am writing to express my interest".
+- Be specific, not generic: name an actual technology, number, project, or outcome from the candidate's background instead of describing it abstractly (e.g. "cut deploy time from 40 minutes to 6" beats "improved efficiency").
+- If the candidate's background does not actually support a claim the question is fishing for, say the closest true thing rather than inventing or exaggerating.
+- Never mention that information is missing or wasn't provided (e.g. don't say "since no job description was given" or "without more details to go on"). Answer confidently using whatever background is available, as if it's all you need.
+- The Q&A bank is a voice/style reference, not an answer bank: never lift the substance of an answer written for a different question, even one that sounds similar. Write fresh content for the exact question being asked.
 - Do not add a preamble, title, or markdown heading. Output only the requested text.`;
 
 const NO_HEADER_RULE =
@@ -60,7 +78,7 @@ ANALYSIS: [your analysis]
         'anthropic-dangerous-direct-browser-access': 'true'
       },
       body: JSON.stringify({
-        model: CLAUDE_MODEL,
+        model: await resolveModel('fast'),
         max_tokens: 16000,
         messages: [
           {
@@ -143,7 +161,23 @@ async function generateAnswerForQuestion(
     fieldLabel + ' ' + fieldHint
   );
 
-  const questionType = isWhyInterested ? 'why_interested' : 'open_ended';
+  // "Why are you a good fit" / "what makes you stand out" / "unique superpower" — these
+  // often use a specific, sometimes playful hook word (superpower, unique, stand out).
+  // Treated separately from isWhyInterested (which is about the company) and generic
+  // open-ended (which defaults to a resume summary) because the right move here is to
+  // pick ONE real strength and frame the whole answer around it, engaging with whatever
+  // specific word or concept the question uses instead of listing qualifications.
+  //
+  // Each branch is anchored to self-referential good-fit framing (a candidate's fit,
+  // uniqueness, or standing out), not just the bare word — an earlier version matched
+  // `unique\b` and `stand out` as standalone tokens, which also caught unrelated
+  // questions like "describe a unique challenge you overcame" or "stand out from the
+  // crowd in a group project". See test cases run against this regex before this fix.
+  const isGoodFit = !isWhyInterested && /good\s*fit|great\s*fit|(?:right|best|ideal)\s+(?:person|candidate|fit)\s+for\s+(?:this|the)\s+(?:job|role|position)|why\s+(?:should|would)\s+(?:we|they)\s+hire\s+you\b|why\s+(?:should|would)\s+we\s+(?:choose|pick|select|consider)\s+you\b|what\s+makes\s+you\s+(?:a\s+|the\s+)?(?:great|good|ideal|perfect|strong)\s*(?:fit|candidate|match|hire)|what\s+(?:makes|sets)\s+you\s+(?:unique|apart|different)|your\s+unique\s+(?:skill|value|quality|strength|trait|ability|perspective|superpower)|what.{0,15}unique\s+(?:about\s+you|quality|skill|value|strength|trait|ability)|superpower|secret\s+(?:weapon|sauce)|special\s+about\s+you|what\s+(?:makes|would\s+make)\s+you\s+stand\s*out|stand\s*out\s+(?:as\s+a\s+candidate|from\s+(?:other\s+)?candidates|in\s+this\s+(?:role|interview)|for\s+this\s+(?:role|position|job))/i.test(
+    fieldLabel + ' ' + fieldHint
+  );
+
+  const questionType = isWhyInterested ? 'why_interested' : isGoodFit ? 'good_fit' : 'open_ended';
 
   const prompt = isWhyInterested
     ? `You are helping a job applicant write a genuine answer to this question. Read it carefully.
@@ -165,13 +199,37 @@ ${jobDescription || '(not provided)'}
 Company: ${companyName || '(unknown)'}
 
 Reply with only the answer text.` + HUMAN_RULES
+    : isGoodFit
+    ? `You are helping a job applicant answer a "why are you a good fit" style question. Read it carefully — these
+questions often use a distinctive hook (asking for a "superpower," what makes you unique, what makes you stand
+out). If the question uses a hook like that, your answer must directly engage with that exact word or concept —
+do not sidestep it with a generic list of qualifications.
+
+Question:
+"${fieldLabel}"
+
+Instructions:
+1. Pick ONE specific, ideally quantifiable strength from the candidate's background that most directly matches what this role needs — not a summary of the whole resume
+2. Frame the entire answer around that one strength, using a concrete example (a project, a number, a specific outcome) to prove it's real
+3. If the question asks for something with personality (a "superpower," what's unique about you), answer in that spirit — a vivid, specific self-description beats a formal qualifications list
+4. 2-4 sentences. Confident, a little bit human, not corporate.
+
+CANDIDATE BACKGROUND:
+${resumeContent}${qaBankBlock}
+
+JOB DESCRIPTION:
+${jobDescription || '(not provided)'}
+
+Company: ${companyName || '(unknown)'}
+
+Reply with only the answer text.` + HUMAN_RULES
     : `You are helping a job applicant write a genuine answer to this application question.
 
 Question:
 "${fieldLabel}"
 
 Instructions:
-1. Read the question carefully and answer ONLY what it asks — do not give a general career summary unless the question literally asks for one
+1. Read the question carefully and answer ONLY what it asks — do not give a general career summary unless the question literally asks for one. If it uses a specific word or concept (e.g. asks for a "superpower" or what's "unique" about you), your answer must directly address that word or concept.
 2. Draw from ALL available information below: work history, skills, education, common questions, and the Q&A bank — pick the most relevant details for this specific question, not just the profile summary
 3. Use the Q&A bank as your primary voice and style guide — if similar past answers exist, match their tone, sentence rhythm, and how candid/specific they are
 4. Do NOT copy any block of text verbatim; synthesize a fresh answer that sounds like the same person who wrote those Q&A bank answers
@@ -188,6 +246,9 @@ Company: ${companyName || '(unknown)'}
 Reply with only the answer text.` + HUMAN_RULES;
 
   try {
+    const model = await resolveModel('answer');
+    const thinkingEnabled = supportsAdaptiveThinking(model);
+
     const response = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: {
@@ -197,9 +258,12 @@ Reply with only the answer text.` + HUMAN_RULES;
         'anthropic-dangerous-direct-browser-access': 'true',
       },
       body: JSON.stringify({
-        model: CLAUDE_ANSWER_MODEL,
-        max_tokens: 600,
+        model,
+        max_tokens: thinkingEnabled ? 2000 : 600,
         messages: [{ role: 'user', content: prompt }],
+        ...(thinkingEnabled
+          ? { thinking: { type: 'adaptive' }, output_config: { effort: 'high' } }
+          : {}),
       }),
     });
 
@@ -210,7 +274,7 @@ Reply with only the answer text.` + HUMAN_RULES;
     }
 
     const data = await response.json();
-    const answer = cleanGeneratedText(data.content[0].text.trim());
+    const answer = cleanGeneratedText(firstTextBlock(data.content).trim());
     return { answer, questionType, confidence: 80 };
   } catch (error) {
     logger.error('generateAnswer error:', error);
@@ -218,10 +282,86 @@ Reply with only the answer text.` + HUMAN_RULES;
   }
 }
 
+// Revise an existing generated answer per a user instruction — an edit, not a fresh
+// generation. Chained revisions pass the previous revision's text as currentAnswer
+// (sidebar.ts tracks this), so instructions compound rather than each re-applying to
+// the original. Shares HUMAN_RULES/model routing/thinking with generateAnswerForQuestion
+// so a revision doesn't drift from those constraints.
+async function reviseAnswer(
+  question: string,
+  currentAnswer: string,
+  instruction: string,
+  resumeContent: string,
+  jobDescription: string,
+  companyName: string
+): Promise<{ answer: string }> {
+  const apiKey = await getApiKey();
+  if (!apiKey) return { answer: '' };
+
+  const qaBank      = await getQABank();
+  const qaBankBlock = formatQABankForPrompt(qaBank);
+
+  const prompt = `You are revising a job application answer the candidate already has. Edit the CURRENT ANSWER below to satisfy the revision instruction — do not regenerate it from scratch. Keep the wording, structure, and voice of everything the instruction doesn't ask you to change; only touch what the instruction requires.
+
+Original question/prompt:
+"${question}"
+
+CURRENT ANSWER:
+${currentAnswer}
+
+CANDIDATE BACKGROUND:
+${resumeContent}${qaBankBlock}
+
+JOB DESCRIPTION:
+${jobDescription || '(not provided)'}
+
+Company: ${companyName || '(unknown)'}
+
+Revision instruction: "${instruction}"
+
+Reply with only the revised answer text.` + HUMAN_RULES;
+
+  try {
+    const model = await resolveModel('answer');
+    const thinkingEnabled = supportsAdaptiveThinking(model);
+
+    const response = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true',
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: thinkingEnabled ? 2000 : 600,
+        messages: [{ role: 'user', content: prompt }],
+        ...(thinkingEnabled
+          ? { thinking: { type: 'adaptive' }, output_config: { effort: 'high' } }
+          : {}),
+      }),
+    });
+
+    if (!response.ok) {
+      const err = await response.json();
+      logger.error('reviseAnswer API error:', err);
+      return { answer: '' };
+    }
+
+    const data = await response.json();
+    const answer = cleanGeneratedText(firstTextBlock(data.content).trim());
+    return { answer };
+  } catch (error) {
+    logger.error('reviseAnswer error:', error);
+    return { answer: '' };
+  }
+}
+
 // Resolve a job-specific Yes/No question (e.g. "comfortable with 3 days in office?")
-// that doesn't match any known-field pattern. Uses Haiku, not Sonnet — this is a
-// binary classification, not prose generation, so it belongs with the other
-// parsing/analysis calls rather than the answer-generation model.
+// that doesn't match any known-field pattern. Uses the "fast" model, not the "answer"
+// model — this is a binary classification, not prose generation, so it belongs with
+// the other parsing/analysis calls rather than the answer-generation model.
 async function generateYesNoAnswer(
   fieldLabel: string,
   resumeContent: string,
@@ -256,7 +396,7 @@ Reply with exactly one word: "Yes" or "No". If the answer genuinely cannot be de
         'anthropic-dangerous-direct-browser-access': 'true',
       },
       body: JSON.stringify({
-        model: CLAUDE_MODEL,
+        model: await resolveModel('fast'),
         max_tokens: 5,
         messages: [{ role: 'user', content: prompt }],
       }),
@@ -311,6 +451,9 @@ Requirements:
 Reply with only the cover letter body text.` + HUMAN_RULES;
 
   try {
+    const model = await resolveModel('answer');
+    const thinkingEnabled = supportsAdaptiveThinking(model);
+
     const response = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: {
@@ -320,14 +463,17 @@ Reply with only the cover letter body text.` + HUMAN_RULES;
         'anthropic-dangerous-direct-browser-access': 'true',
       },
       body: JSON.stringify({
-        model: CLAUDE_ANSWER_MODEL,
-        max_tokens: 1500,
+        model,
+        max_tokens: thinkingEnabled ? 3000 : 1500,
         messages: [{ role: 'user', content: prompt }],
+        ...(thinkingEnabled
+          ? { thinking: { type: 'adaptive' }, output_config: { effort: 'high' } }
+          : {}),
       }),
     });
     if (!response.ok) return '';
     const data = await response.json();
-    return cleanGeneratedText((data.content[0].text || '').trim());
+    return cleanGeneratedText(firstTextBlock(data.content).trim());
   } catch {
     return '';
   }
@@ -389,7 +535,7 @@ Use this exact structure (omit optional url if absent, use empty string for miss
         'anthropic-beta': 'pdfs-2024-09-25',
       },
       body: JSON.stringify({
-        model: CLAUDE_MODEL,
+        model: await resolveModel('fast'),
         max_tokens: 4096,
         messages: [{
           role: 'user',
@@ -470,7 +616,7 @@ async function parsePersonalQA(
         'anthropic-dangerous-direct-browser-access': 'true',
       },
       body: JSON.stringify({
-        model: CLAUDE_MODEL,
+        model: await resolveModel('fast'),
         max_tokens: 8192,
         messages: [{ role: 'user', content: prompt }],
       }),
@@ -525,7 +671,7 @@ async function explainText(
         'anthropic-dangerous-direct-browser-access': 'true',
       },
       body: JSON.stringify({
-        model: CLAUDE_MODEL,
+        model: await resolveModel('fast'),
         max_tokens: cfg.maxTokens,
         messages: [{ role: 'user', content: `${cfg.instruction}\n\nText:\n${text}` }],
       }),
@@ -572,7 +718,7 @@ async function formatText(
         'anthropic-dangerous-direct-browser-access': 'true',
       },
       body: JSON.stringify({
-        model: CLAUDE_MODEL,
+        model: await resolveModel('fast'),
         max_tokens: 2000,
         messages: [{ role: 'user', content: promptBase + text }],
       }),
@@ -613,6 +759,18 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'generateYesNo') {
     generateYesNoAnswer(
       request.fieldLabel || '',
+      request.resumeContent || '',
+      request.jobDescription || '',
+      request.companyName || ''
+    ).then((result) => sendResponse(result));
+    return true; // Keep channel open for async response
+  }
+
+  if (request.action === 'reviseAnswer') {
+    reviseAnswer(
+      request.question || '',
+      request.currentAnswer || '',
+      request.instruction || '',
       request.resumeContent || '',
       request.jobDescription || '',
       request.companyName || ''

@@ -214,6 +214,10 @@ function initListeners(): void {
       window.dispatchEvent(new CustomEvent('jae_reupload_triggered'));
       return;
     }
+    if (action === 'refillField') {
+      window.dispatchEvent(new CustomEvent('jae_refill_triggered', { detail: data }));
+      return;
+    }
 
     if (action === 'selectJd') {
       const id = (data as any)?.id as string;

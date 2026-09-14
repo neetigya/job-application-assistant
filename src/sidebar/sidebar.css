@@ -377,6 +377,21 @@ html, body {
 }
 .fill-chip svg { flex-shrink: 0; }
 
+.fill-chip-refill {
+  all: unset;
+  cursor: pointer;
+  font-size: 11px;
+  color: var(--muted);
+  padding: 0 2px;
+  border-radius: 3px;
+  flex-shrink: 0;
+  line-height: 1;
+  transition: opacity 0.1s, background 0.1s, color 0.1s;
+}
+.fill-chip-refill:hover  { background: var(--border); color: var(--accent); }
+.fill-chip-refill:disabled { color: var(--muted); opacity: 0.6; cursor: default; }
+.fill-chip-refill.spinning { display: inline-block; animation: spin 1s linear infinite; }
+
 /* Old feed entries (still used for in-progress animation) */
 .feed-entry {
   display: flex;
@@ -473,7 +488,7 @@ html, body {
 #context-indicator.warn { color: #b45309; }
 
 /* ── Result / Explain areas ──────────────────────────────────── */
-#result-area, #explain-area {
+#explain-area {
   white-space: pre-wrap;
   word-break: break-word;
   font-size: 13px;
@@ -487,6 +502,57 @@ html, body {
   overflow-y: auto;
   margin-bottom: 6px;
 }
+
+/* ── Answer versions (original + revisions) ──────────────────── */
+.version-card { margin-bottom: 8px; }
+.version-card:last-child { margin-bottom: 0; }
+.version-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 4px;
+}
+.version-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.version-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text);
+  background: var(--subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+/* ── Revise row ────────────────────────────────────────────────── */
+#revise-row { margin-top: 10px; }
+#revise-input {
+  width: 100%;
+  height: 44px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px;
+  font-size: 13px;
+  font-family: var(--font);
+  color: var(--text);
+  background: var(--subtle);
+  resize: vertical;
+  margin-bottom: 6px;
+  line-height: 1.5;
+}
+#revise-input:focus { outline: 2px solid var(--accent); border-color: transparent; }
+.revise-status { font-size: 11px; margin-top: 6px; }
+.revise-status.error { color: var(--danger); }
+.revise-status.loading-text { margin-top: 6px; }
 
 /* ── Buttons ──────────────────────────────────────────────────── */
 .btn-primary {

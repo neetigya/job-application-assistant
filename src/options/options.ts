@@ -1,6 +1,8 @@
 // Options page script
-import { ResumeData, WorkHistory, Education, ComplianceAnswers, Project } from '../types/resume';
+import { ResumeData, WorkHistory, Education, ComplianceAnswers, Project, CollectedAnswer, CollectedPendingAnswer } from '../types/resume';
 import { getTestResumeData } from '../utils/testDataStub';
+import { normalizeQuestion } from '../utils/questionAnswerer';
+import { AVAILABLE_MODELS, DEFAULT_MODEL_SETTINGS, ModelSettings, getModelSettings, saveModelSettings } from '../utils/models';
 
 interface Question {
   id: string;
@@ -11,6 +13,10 @@ interface Question {
 interface Preferences {
   coverLetterStyle: string;
   emphasisAreas: string;
+  // Collected Input capture toggle — read directly by content scripts, default
+  // true when absent. Bound to the "Capture answers from applications" toggle
+  // on this Preferences tab.
+  collectAnswers?: boolean;
 }
 
 // ─── Resume form state ────────────────────────────────────────────────────────
@@ -758,16 +764,61 @@ document.getElementById('saveApiKeyBtn')?.addEventListener('click', () => {
   });
 });
 
+// ─── AI Model Settings ────────────────────────────────────────────────────────
+
+function populateModelSelect(select: HTMLSelectElement, selected: string): void {
+  select.innerHTML = AVAILABLE_MODELS.map(m =>
+    `<option value="${escapeAttr(m.id)}" ${m.id === selected ? 'selected' : ''}>${escapeHTML(m.label)}</option>`
+  ).join('');
+}
+
+async function loadModelSettings(): Promise<void> {
+  const settings = await getModelSettings();
+  const answerSel = document.getElementById('answerModel') as HTMLSelectElement | null;
+  const fastSel = document.getElementById('fastModel') as HTMLSelectElement | null;
+  if (answerSel) populateModelSelect(answerSel, settings.answer);
+  if (fastSel) populateModelSelect(fastSel, settings.fast);
+}
+
+document.getElementById('saveModelSettingsBtn')?.addEventListener('click', async () => {
+  const answerSel = document.getElementById('answerModel') as HTMLSelectElement;
+  const fastSel = document.getElementById('fastModel') as HTMLSelectElement;
+  const settings: ModelSettings = { answer: answerSel.value, fast: fastSel.value };
+  await saveModelSettings(settings);
+  showStatus('modelSettingsStatus', 'Model settings saved!', 'success');
+});
+
+document.getElementById('resetModelSettingsBtn')?.addEventListener('click', async () => {
+  await saveModelSettings(DEFAULT_MODEL_SETTINGS);
+  await loadModelSettings();
+  showStatus('modelSettingsStatus', 'Reset to recommended models.', 'success');
+});
+
 // ─── Preferences ─────────────────────────────────────────────────────────────
 
 document.getElementById('savePreferencesBtn')?.addEventListener('click', () => {
+  const collectBtn = document.getElementById('collectAnswersToggleBtn') as HTMLButtonElement | null;
   const preferences: Preferences = {
     coverLetterStyle: (document.getElementById('coverLetterStyle') as HTMLSelectElement).value,
     emphasisAreas: (document.getElementById('emphasisAreas') as HTMLTextAreaElement).value,
+    collectAnswers: collectBtn ? collectBtn.textContent?.trim() === 'On' : true,
   };
 
   chrome.storage.local.set({ preferences }, () => {
     showStatus('preferencesStatus', 'Preferences saved!', 'success');
+  });
+});
+
+// ─── Collect-answers toggle (immediate save, mirrors smsConsentToggleBtn) ─────
+
+document.getElementById('collectAnswersToggleBtn')?.addEventListener('click', () => {
+  const btn = document.getElementById('collectAnswersToggleBtn') as HTMLButtonElement;
+  const next = btn.textContent?.trim() !== 'On';
+  chrome.storage.local.get(['preferences'], (res: any) => {
+    const preferences: Preferences = { ...(res.preferences || {}), collectAnswers: next };
+    chrome.storage.local.set({ preferences }, () => {
+      btn.textContent = next ? 'On' : 'Off';
+    });
   });
 });
 
@@ -1032,10 +1083,6 @@ document.getElementById('qaImportBtn')?.addEventListener('click', () => {
   (document.getElementById('qaImportInput') as HTMLInputElement).click();
 });
 
-function normalizeQuestion(q: string): string {
-  return q.trim().toLowerCase().replace(/\s+/g, ' ');
-}
-
 document.getElementById('qaImportInput')?.addEventListener('change', async (e) => {
   const input = e.target as HTMLInputElement;
   const file = input.files?.[0];
@@ -1275,6 +1322,214 @@ document.getElementById('downloadLogsTxtBtn')?.addEventListener('click', async (
   downloadFile(logsToText(logs), 'form_logs.txt', 'text/plain');
 });
 
+// ─── Collected Input ──────────────────────────────────────────────────────────
+// Separate from jae_qa_bank — real answers captured from applications, reviewed
+// here before they're promoted into jae_collected_active for use in generation.
+
+const COLLECTED_ACTIVE_KEY  = 'jae_collected_active';
+const COLLECTED_PENDING_KEY = 'jae_collected_pending';
+const COLLECTED_ACTIVE_CAP  = 100;
+const COLLECTED_PENDING_CAP = 25;
+
+function loadCollectedActive(): Promise<CollectedAnswer[]> {
+  return new Promise(r => chrome.storage.local.get([COLLECTED_ACTIVE_KEY], res => r((res as any)[COLLECTED_ACTIVE_KEY] || [])));
+}
+function saveCollectedActive(list: CollectedAnswer[]): Promise<void> {
+  return new Promise(r => chrome.storage.local.set({ [COLLECTED_ACTIVE_KEY]: list }, r));
+}
+function loadCollectedPending(): Promise<CollectedPendingAnswer[]> {
+  return new Promise(r => chrome.storage.local.get([COLLECTED_PENDING_KEY], res => r((res as any)[COLLECTED_PENDING_KEY] || [])));
+}
+function saveCollectedPending(list: CollectedPendingAnswer[]): Promise<void> {
+  return new Promise(r => chrome.storage.local.set({ [COLLECTED_PENDING_KEY]: list }, r));
+}
+
+function renderCollectedActive(list: CollectedAnswer[]): void {
+  const header    = document.getElementById('collectedActiveHeader')!;
+  const container = document.getElementById('collectedActiveList')!;
+  header.textContent = `Used in Future Applications (${list.length}/${COLLECTED_ACTIVE_CAP})`;
+  container.innerHTML = '';
+
+  if (!list.length) {
+    container.innerHTML = '<div class="qa-bank-empty">Nothing here yet — promote an answer from "Needs Evaluation" once you\'ve filled out a real application.</div>';
+    return;
+  }
+
+  list.forEach(entry => {
+    const item = document.createElement('div');
+    item.className = 'qa-bank-item';
+    item.dataset.id = entry.id;
+
+    const preview = entry.answer.length > 160 ? entry.answer.slice(0, 160) + '…' : entry.answer;
+
+    item.innerHTML = `
+      <div class="qa-view">
+        <div class="qa-q">${escapeHTML(entry.question)}</div>
+        <div class="qa-a">${escapeHTML(preview)}</div>
+        <div class="qa-actions">
+          <button class="btn-secondary" style="font-size:12px;padding:5px 12px;" data-action="edit">Edit</button>
+          <button class="btn-secondary" style="font-size:12px;padding:5px 12px;color:#ff6b6b;border-color:#5e2e2e;" data-action="remove">Remove</button>
+        </div>
+      </div>
+      <div class="qa-edit-form">
+        <div class="form-group" style="margin-bottom:10px;">
+          <label>Question</label>
+          <input type="text" class="qa-edit-q" value="${escapeAttr(entry.question)}">
+        </div>
+        <div class="form-group" style="margin-bottom:10px;">
+          <label>Answer</label>
+          <textarea class="qa-edit-a" style="min-height:90px;">${escapeHTML(entry.answer)}</textarea>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button class="btn-primary" style="font-size:12px;padding:5px 14px;" data-action="save-edit">Save</button>
+          <button class="btn-secondary" style="font-size:12px;padding:5px 14px;" data-action="cancel-edit">Cancel</button>
+        </div>
+      </div>
+    `;
+
+    item.addEventListener('click', async (e) => {
+      const btn = (e.target as HTMLElement).closest('[data-action]') as HTMLElement | null;
+      if (!btn) return;
+      const action = btn.dataset.action;
+      const id = item.dataset.id!;
+
+      if (action === 'edit') {
+        item.classList.add('editing');
+        (item.querySelector('.qa-edit-q') as HTMLInputElement).focus();
+
+      } else if (action === 'cancel-edit') {
+        item.classList.remove('editing');
+
+      } else if (action === 'save-edit') {
+        const q = (item.querySelector('.qa-edit-q') as HTMLInputElement).value.trim();
+        const a = (item.querySelector('.qa-edit-a') as HTMLTextAreaElement).value.trim();
+        if (!q || !a) return;
+        const active = await loadCollectedActive();
+        const idx = active.findIndex(e => e.id === id);
+        if (idx >= 0) active[idx] = { ...active[idx], question: q, answer: a, updatedAt: Date.now() };
+        await saveCollectedActive(active);
+        renderCollectedActive(active);
+        showStatus('collectedStatus', 'Saved.', 'success');
+
+      } else if (action === 'remove') {
+        if (!confirm('Remove this answer from Used in Future Applications?')) return;
+        const active = await loadCollectedActive();
+        const updated = active.filter(e => e.id !== id);
+        await saveCollectedActive(updated);
+        renderCollectedActive(updated);
+      }
+    });
+
+    container.appendChild(item);
+  });
+}
+
+async function promotePendingEntry(id: string, answerText: string): Promise<void> {
+  const [pending, active] = await Promise.all([loadCollectedPending(), loadCollectedActive()]);
+  const entry = pending.find(e => e.id === id);
+  if (!entry) return;
+
+  if (active.length >= COLLECTED_ACTIVE_CAP) {
+    showStatus(
+      'collectedStatus',
+      "You've reached 100 saved answers. Remove a few to add more — a tool to merge similar questions together is planned for later.",
+      'error'
+    );
+    return;
+  }
+
+  const now = Date.now();
+  active.unshift({
+    id: crypto.randomUUID(),
+    question: entry.question,
+    answer: answerText,
+    source: entry.source,
+    createdAt: entry.createdAt,
+    updatedAt: now,
+  });
+
+  const updatedPending = pending.filter(e => e.id !== id);
+
+  await Promise.all([saveCollectedActive(active), saveCollectedPending(updatedPending)]);
+  renderCollectedActive(active);
+  renderCollectedPending(updatedPending);
+  showStatus('collectedStatus', 'Added to Used in Future Applications.', 'success');
+}
+
+function renderCollectedPending(list: CollectedPendingAnswer[]): void {
+  const header    = document.getElementById('collectedPendingHeader')!;
+  const container = document.getElementById('collectedPendingList')!;
+  header.textContent = `Needs Evaluation (${list.length}/${COLLECTED_PENDING_CAP})`;
+  container.innerHTML = '';
+
+  if (!list.length) {
+    container.innerHTML = '<div class="qa-bank-empty">No captured answers yet. As you fill out real job applications, answers you type or edit will show up here for review.</div>';
+    return;
+  }
+
+  [...list].sort((a, b) => b.capturedAt - a.capturedAt).forEach(entry => {
+    const item = document.createElement('div');
+    item.className = 'qa-bank-item';
+    item.dataset.id = entry.id;
+
+    const preview = entry.answer.length > 160 ? entry.answer.slice(0, 160) + '…' : entry.answer;
+    const badge = entry.matchesActive ? '<span class="match-badge">Matches a saved answer</span>' : '';
+
+    item.innerHTML = `
+      <div class="qa-view">
+        <div class="qa-q">${escapeHTML(entry.question)}${badge}</div>
+        <div class="qa-a">${escapeHTML(preview)}</div>
+        <div class="qa-actions">
+          <button class="btn-primary" style="font-size:12px;padding:5px 12px;" data-action="use">Use for Future Applications</button>
+          <button class="btn-secondary" style="font-size:12px;padding:5px 12px;" data-action="edit">Edit &amp; Use</button>
+          <button class="btn-secondary" style="font-size:12px;padding:5px 12px;color:#ff6b6b;border-color:#5e2e2e;" data-action="remove">Remove</button>
+        </div>
+      </div>
+      <div class="qa-edit-form">
+        <div class="form-group" style="margin-bottom:10px;">
+          <label>Answer</label>
+          <textarea class="qa-edit-a" style="min-height:90px;">${escapeHTML(entry.answer)}</textarea>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button class="btn-primary" style="font-size:12px;padding:5px 14px;" data-action="save-edit-use">Use for Future Applications</button>
+          <button class="btn-secondary" style="font-size:12px;padding:5px 14px;" data-action="cancel-edit">Cancel</button>
+        </div>
+      </div>
+    `;
+
+    item.addEventListener('click', async (e) => {
+      const btn = (e.target as HTMLElement).closest('[data-action]') as HTMLElement | null;
+      if (!btn) return;
+      const action = btn.dataset.action;
+      const id = item.dataset.id!;
+
+      if (action === 'edit') {
+        item.classList.add('editing');
+        (item.querySelector('.qa-edit-a') as HTMLTextAreaElement).focus();
+
+      } else if (action === 'cancel-edit') {
+        item.classList.remove('editing');
+
+      } else if (action === 'remove') {
+        const pending = await loadCollectedPending();
+        const updated = pending.filter(e => e.id !== id);
+        await saveCollectedPending(updated);
+        renderCollectedPending(updated);
+
+      } else if (action === 'use') {
+        await promotePendingEntry(id, entry.answer);
+
+      } else if (action === 'save-edit-use') {
+        const a = (item.querySelector('.qa-edit-a') as HTMLTextAreaElement).value.trim();
+        if (!a) return;
+        await promotePendingEntry(id, a);
+      }
+    });
+
+    container.appendChild(item);
+  });
+}
+
 // ─── Full Backup — Export / Import ────────────────────────────────────────────
 
 interface BackupBundle {
@@ -1477,20 +1732,26 @@ function initNavSwitcher(): void {
   });
 }
 
-// ─── Resume sub-tabs ──────────────────────────────────────────────────────────
+// ─── Sub-tabs ─────────────────────────────────────────────────────────────────
+// Scoped per .settings-section so independent tab groups (Resume, Collected
+// Input) don't clobber each other's active state — a single page-wide selector
+// would deactivate Resume's tabs when a Collected Input tab is clicked.
 
-function initResumeSubTabs(): void {
-  const subtabBtns = document.querySelectorAll<HTMLButtonElement>('.subtab-btn[data-subtab]');
-  const subtabs    = document.querySelectorAll<HTMLElement>('.resume-subtab');
+function initSubTabGroups(): void {
+  document.querySelectorAll<HTMLElement>('.settings-section').forEach(section => {
+    const subtabBtns = section.querySelectorAll<HTMLButtonElement>('.subtab-btn[data-subtab]');
+    const subtabs    = section.querySelectorAll<HTMLElement>('.resume-subtab');
+    if (!subtabBtns.length) return;
 
-  subtabBtns.forEach(btn => {
-    btn.addEventListener('click', () => {
-      const target = btn.dataset.subtab!;
+    subtabBtns.forEach(btn => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.subtab!;
 
-      subtabBtns.forEach(b => b.classList.toggle('active', b.dataset.subtab === target));
-      subtabs.forEach(tab => {
-        const tabId = tab.id.replace('subtab-', '');
-        tab.classList.toggle('active', tabId === target);
+        subtabBtns.forEach(b => b.classList.toggle('active', b.dataset.subtab === target));
+        subtabs.forEach(tab => {
+          const tabId = tab.id.replace('subtab-', '');
+          tab.classList.toggle('active', tabId === target);
+        });
       });
     });
   });
@@ -1636,10 +1897,12 @@ window.addEventListener('load', () => {
   });
 
   initNavSwitcher();
-  initResumeSubTabs();
+  initSubTabGroups();
   initPDFStorageSection();
   initResumePDFParser();
   loadQABank().then(renderQABank);
+  loadCollectedActive().then(renderCollectedActive);
+  loadCollectedPending().then(renderCollectedPending);
 
   // Load API key
   chrome.storage.local.get(['apiKey'], (result: { [key: string]: any }) => {
@@ -1647,6 +1910,9 @@ window.addEventListener('load', () => {
       (document.getElementById('apiKey') as HTMLInputElement).value = result.apiKey;
     }
   });
+
+  // Load AI model settings
+  loadModelSettings();
 
   // Load preferences
   chrome.storage.local.get(['preferences'], (result: { [key: string]: any }) => {
@@ -1656,6 +1922,8 @@ window.addEventListener('load', () => {
       (document.getElementById('emphasisAreas') as HTMLTextAreaElement).value =
         result.preferences.emphasisAreas;
     }
+    const collectBtn = document.getElementById('collectAnswersToggleBtn') as HTMLButtonElement | null;
+    if (collectBtn) collectBtn.textContent = result.preferences?.collectAnswers !== false ? 'On' : 'Off';
   });
 
   // Load resume
