@@ -81,6 +81,11 @@ export interface Project {
 export interface WorkHistory {
   jobTitle: string;
   company: string;
+  // Where the role was based, e.g. "Austin, TX". Workday marks this required on
+  // every work-experience block (confirmed live 2026-09-15), and without it the
+  // application cannot be submitted — previously it had to be guessed from the
+  // company name. Optional so resumes saved before this field existed still load.
+  location?: string;
   startDate: string;
   endDate: string;
   isPresent: boolean;
@@ -92,6 +97,11 @@ export interface Education {
   school: string;
   degree: string;
   fieldOfStudy: string;
+  // Year/month study began. Workday's education block has a required "From"
+  // alongside the graduation date; storing only graduationDate meant the start
+  // year had to be inferred from typical degree length. Optional for the same
+  // backward-compatibility reason as WorkHistory.location.
+  startDate?: string;
   graduationDate: string;
 }
 

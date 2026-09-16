@@ -53,6 +53,14 @@ function createJobEntry(index: number, data?: WorkHistory): HTMLElement {
 
     <div class="form-row">
       <div class="form-group">
+        <label>Location</label>
+        <input type="text" class="job-location" placeholder="Austin, TX" value="${escapeAttr(data?.location ?? '')}">
+      </div>
+      <div class="form-group"></div>
+    </div>
+
+    <div class="form-row">
+      <div class="form-group">
         <label>Start Date *</label>
         <input type="text" class="job-start-date" placeholder="MM/YYYY" value="${escapeAttr(data?.startDate ?? '')}">
         <span class="field-error" data-field="startDate">Start date is required.</span>
@@ -151,10 +159,18 @@ function createEducationEntry(index: number, data?: Education): HTMLElement {
         <input type="text" class="edu-field" placeholder="Computer Science" value="${escapeAttr(data?.fieldOfStudy ?? '')}">
       </div>
       <div class="form-group">
+        <label>Start Date</label>
+        <input type="text" class="edu-start-date" placeholder="MM/YYYY" value="${escapeAttr(data?.startDate ?? '')}">
+      </div>
+    </div>
+
+    <div class="form-row">
+      <div class="form-group">
         <label>Graduation Date *</label>
         <input type="text" class="edu-grad-date" placeholder="MM/YYYY" value="${escapeAttr(data?.graduationDate ?? '')}">
         <span class="field-error" data-field="graduationDate">Graduation date is required.</span>
       </div>
+      <div class="form-group"></div>
     </div>
   `;
 
@@ -405,6 +421,7 @@ function buildResumeObject(): ResumeData {
     workHistory.push({
       jobTitle: entry.querySelector<HTMLInputElement>('.job-title')!.value.trim(),
       company: entry.querySelector<HTMLInputElement>('.job-company')!.value.trim(),
+      location: entry.querySelector<HTMLInputElement>('.job-location')?.value.trim() || '',
       startDate: entry.querySelector<HTMLInputElement>('.job-start-date')!.value.trim(),
       endDate: isPresent ? '' : entry.querySelector<HTMLInputElement>('.job-end-date')!.value.trim(),
       isPresent,
@@ -421,6 +438,7 @@ function buildResumeObject(): ResumeData {
       school: entry.querySelector<HTMLInputElement>('.edu-school')!.value.trim(),
       degree: entry.querySelector<HTMLSelectElement>('.edu-degree')!.value,
       fieldOfStudy: entry.querySelector<HTMLInputElement>('.edu-field')!.value.trim(),
+      startDate: entry.querySelector<HTMLInputElement>('.edu-start-date')?.value.trim() || '',
       graduationDate: entry.querySelector<HTMLInputElement>('.edu-grad-date')!.value.trim(),
     });
   });
@@ -1633,8 +1651,12 @@ document.getElementById('importFileInput')?.addEventListener('change', async (e)
 
 document.getElementById('importConfirmBtn')?.addEventListener('click', async () => {
   const b = pendingImportBundle;
-  if (!b) return;
+  if (!b) {
+    showStatus('importStatus', 'No backup file loaded — choose a file first.', 'error');
+    return;
+  }
 
+  try {
   const overwrite = (document.querySelector('input[name="importMode"]:checked') as HTMLInputElement)?.value !== 'keep';
   const wants = (id: string) => {
     const el = document.getElementById(id) as HTMLInputElement | null;
@@ -1692,7 +1714,18 @@ document.getElementById('importConfirmBtn')?.addEventListener('click', async () 
   }
 
   if (Object.keys(toSet).length) {
-    await new Promise<void>(resolve => chrome.storage.local.set(toSet, resolve));
+    // Callback form: it neither throws nor rejects, it reports failure through
+    // chrome.runtime.lastError. Without this check the surrounding try/catch is
+    // useless for the very case it was added for — when Chrome cannot create the
+    // extension's storage the write silently does nothing, and we would then tell
+    // the user "Imported … Reloading" and reload onto an empty profile.
+    await new Promise<void>((resolve, reject) => {
+      chrome.storage.local.set(toSet, () => {
+        const err = chrome.runtime.lastError;
+        if (err) reject(new Error(err.message || 'chrome.storage.local.set failed'));
+        else resolve();
+      });
+    });
   }
 
   if (!summary.length) {
@@ -1704,6 +1737,15 @@ document.getElementById('importConfirmBtn')?.addEventListener('click', async () 
   document.getElementById('importPreview')!.style.display = 'none';
   pendingImportBundle = null;
   setTimeout(() => window.location.reload(), 1200);
+  } catch (err) {
+    // Without this, any storage-layer failure rejected the async handler silently and
+    // the button looked dead — exactly the symptom hit on 2026-09-15, when Chrome could
+    // not create the extension's LevelDB store (profile path over Windows MAX_PATH) and
+    // every chrome.storage.local call threw. Surface it instead of swallowing it.
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error('[import] failed:', err);
+    showStatus('importStatus', `Import failed: ${msg}`, 'error');
+  }
 });
 
 document.getElementById('clearLogsBtn')?.addEventListener('click', async () => {

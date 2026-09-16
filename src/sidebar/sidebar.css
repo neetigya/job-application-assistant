@@ -351,6 +351,24 @@ html, body {
   flex-shrink: 0;
 }
 .fill-attention-action.warning { color: var(--warning); }
+
+/* Retry button on a field the fill could not complete. Mirrors
+   .fill-chip-refill but reads as a button rather than a bare glyph, since an
+   attention row has space for a label and the action is less obvious there. */
+.fill-attention-refill {
+  flex-shrink: 0;
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+  padding: 3px 7px;
+  cursor: pointer;
+}
+.fill-attention-refill:hover { background: var(--border); color: var(--accent); }
+.fill-attention-refill:disabled { color: var(--muted); opacity: 0.6; cursor: default; }
+.fill-attention-refill.spinning { animation: spin 1s linear infinite; }
 .fill-attention-reason {
   font-size: 11px;
   color: var(--muted);

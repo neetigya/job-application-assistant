@@ -577,11 +577,32 @@ function renderFillComplete(filledCount: number, totalCount: number): void {
       const name = document.createElement('span');
       name.className = 'fill-attention-name';
       name.textContent = entry.label;
-      const action = document.createElement('span');
-      action.className = 'fill-attention-action';
-      action.textContent = 'Fill manually';
       row.appendChild(name);
-      row.appendChild(action);
+
+      // A field we could NOT fill is the one you most want to retry, so it gets
+      // a real Refill button whenever content.ts registered a target for it —
+      // the same control the filled chips have. Without a target (no element to
+      // retry against, e.g. a multi-input date) it falls back to the old static
+      // "Fill manually" hint.
+      if (entry.id !== undefined) {
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'fill-attention-refill';
+        retryBtn.textContent = '↻ Retry';
+        retryBtn.title = 'Try filling this field again';
+        retryBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          retryBtn.disabled = true;
+          retryBtn.classList.add('spinning');
+          sendUp('refillField', { id: entry.id });
+        });
+        row.appendChild(retryBtn);
+      } else {
+        const action = document.createElement('span');
+        action.className = 'fill-attention-action';
+        action.textContent = 'Fill manually';
+        row.appendChild(action);
+      }
       item.appendChild(row);
       if (entry.reason) {
         const reason = document.createElement('div');
@@ -776,6 +797,18 @@ function handleFieldUpdate(data: { id?: number; status?: 'unconfirmed'; value?: 
   entry.status = data.status;
   if (data.value !== undefined) entry.value = data.value;
   if (data.reason !== undefined) entry.reason = data.reason;
+
+  // A successful refill has to move the entry out of "Needs attention".
+  // renderFillComplete partitions on `filled`, and this only ever set `status`,
+  // so a field that retried successfully stayed in the danger group (reading
+  // "Refilled") and the progress count never moved. Only visible since unfilled
+  // entries started rendering at all, which is what gave them a Retry button.
+  if (data.status !== 'unconfirmed' && data.value) {
+    if (!entry.filled) {
+      entry.filled = true;
+      lastFillCounts.filled += 1;
+    }
+  }
 
   if (fillComplete) {
     renderFillComplete(lastFillCounts.filled, lastFillCounts.total);

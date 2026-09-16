@@ -6,7 +6,7 @@ import { isDev, getDevConfig } from '../config/devMode';
 import { initSelectionToolbar } from './selectionToolbar';
 import { initSidebarHost, postToSidebar } from './sidebarHost';
 import { initFieldFixOverlay, registerAiField, updateFieldStatus, verifyFieldWrite, triggerRegenerate } from './fieldFixOverlay';
-import { isWorkdayPage, activateNestedWorkdaySelect } from './workday';
+import { isWorkdayPage, activateNestedWorkdaySelect, fillWorkdayApplication, rewriteWorkdayField, isWorkdayPromptInput, isWorkdayOwnedField } from './workday';
 import { captureAnswer } from './collectedInput';
 
 interface FillResult {
@@ -25,7 +25,17 @@ type RefillTarget =
   | { kind: 'pattern-text'; el: HTMLInputElement | HTMLTextAreaElement }
   | { kind: 'select'; el: HTMLSelectElement }
   | { kind: 'radio-group'; name: string }
-  | { kind: 'button-group'; container: HTMLElement };
+  | { kind: 'button-group'; container: HTMLElement }
+  // Workday's Country/State/Degree render as <button aria-haspopup="listbox">
+  // rather than <select>, and its text fields need the same commit-and-verify
+  // write the Workday pass uses, so they get their own refill kinds.
+  | { kind: 'workday-select'; el: HTMLElement; value: string }
+  | { kind: 'workday-text'; el: HTMLElement; value: string }
+  // A Workday prompt/typeahead (How Did You Hear About Us?) is NOT a button
+  // select: it has no aria-expanded or aria-controls, so pickWorkdayButtonSelect
+  // can never succeed on it. Refill has to replay the same two-level path the
+  // original fill used, which needs the category keywords too.
+  | { kind: 'workday-prompt'; el: HTMLInputElement; container: Element; keywords: string[]; categoryKeywords?: string[] };
 
 const refillRegistry = new Map<number, RefillTarget>();
 // Non-AI refill targets count DOWN from -1 so their ids can never collide with
@@ -574,6 +584,9 @@ function detectPageType(): 'jobPosting' | 'applicationForm' | 'unknown' {
 // AND walk up ancestors for structural indicators.
 function isCustomSelectInput(input: HTMLInputElement): boolean {
   if (input.getAttribute('aria-hidden') === 'true') return false;
+  // Workday prompt widgets expose none of the generic signals below - see
+  // isWorkdayPromptInput for why they need their own check.
+  if (isWorkdayPromptInput(input)) return true;
   // Signals directly on the input (React Select, Downshift, Headless UI)
   if (
     input.getAttribute('role') === 'combobox' ||
@@ -1074,13 +1087,23 @@ function getFieldLabel(el: HTMLElement): string {
 
 // Extracted so a single-field Refill can build the exact same pattern-matching
 // rules fresh from current resume data, without re-running the whole form pass.
-function buildFieldMappings(resumeData: any): Array<{ patterns: RegExp; value: string; label: string }> {
+// `intentionallyBlank` marks a mapping that exists only to CLAIM a field so a
+// broader pattern further down cannot take it. Matching one and writing nothing
+// is the correct outcome, so it is not reported as an unfilled field.
+function buildFieldMappings(resumeData: any): Array<{ patterns: RegExp; value: string; label: string; intentionallyBlank?: boolean }> {
   const p = resumeData.personal;
   const loc = typeof p.location === 'object' ? p.location : { city: '', state: '', country: '', addressLine1: '', zipCode: '' };
   const fullName = `${p.firstName} ${p.lastName}`.trim();
 
   return [
     { patterns: /first.?name|given.?name|fname/,                value: p.firstName,   label: 'First Name' },
+    // Must precede Last Name and the \bname\b fallback below. Workday renders
+    // First / Middle / Last as siblings, so the middle-name field's hint picks
+    // up the neighbouring "Last Name" label and the surname was being written
+    // into it (seen live on Visa: Middle Name = "Saxena"). Claiming it with an
+    // empty value leaves the field blank, which is correct — the resume schema
+    // has no middle name.
+    { patterns: /middle.?name|middle.?initial/,                  value: '',            label: 'Middle Name', intentionallyBlank: true },
     { patterns: /last.?name|family.?name|surname|lname/,         value: p.lastName,    label: 'Last Name' },
     // Negative lookahead excludes third-party-name questions ("please provide their
     // name and affiliation" for a referral, emergency contact, reference, etc.) —
@@ -1091,7 +1114,11 @@ function buildFieldMappings(resumeData: any): Array<{ patterns: RegExp; value: s
     // Negative lookahead excludes "Phone Extension" — the plain \bphone\b match
     // was filling the applicant's full phone number into an unrelated extension
     // field that should stay empty when there's no extension on file.
-    { patterns: /^(?!.*(?:extension|\bext\b)).*(?:phone|telephone|mobile|cell|\btel\b)/, value: p.phone, label: 'Phone' },
+    // Excludes "Phone Extension" and Workday's "Phone Device Type" — both match a
+    // bare /phone/ and neither wants the phone number. Writing the number into
+    // Phone Device Type made Workday report "Invalid id for field" and clear the
+    // selection back to "Select One" (reproduced live on Visa).
+    { patterns: /^(?!.*(?:extension|\bext\b|device.?type|phone.?type)).*(?:phone|telephone|mobile|cell|\btel\b)/, value: p.phone, label: 'Phone' },
     { patterns: /city/,                                          value: loc.city,      label: 'City' },
     { patterns: /\bstate\b|\bprovince\b/,                        value: loc.state,     label: 'State' },
     { patterns: /country/,                                       value: loc.country,   label: 'Country' },
@@ -1101,10 +1128,26 @@ function buildFieldMappings(resumeData: any): Array<{ patterns: RegExp; value: s
     // getting it filled with "city, state" text instead of a real zip code.
     { patterns: /postal.?code|zip.?code|\bzip\b/,                value: loc.zipCode || '', label: 'Postal/Zip Code' },
     { patterns: /address.{0,4}line.{0,4}1\b|street.?address/,    value: loc.addressLine1 || '', label: 'Address Line 1' },
-    { patterns: /location|address/,                              value: [loc.city, loc.state, loc.country].filter(Boolean).join(', '), label: 'Location' },
+    // Address Line 2 and County both fell through to the generic Location
+    // fallback below and got filled with "Austin, TX, United States" on a live
+    // Workday form. Claim them here with empty values so the fallback cannot
+    // reach them: there is no second address line in the resume schema, and
+    // County is not something we can answer. A matched-but-empty mapping leaves
+    // the field blank and stops any later pattern from matching it.
+    { patterns: /address.{0,4}line.{0,4}2\b|\bapt\b|\bsuite\b|\bunit\b/, value: '',     label: 'Address Line 2', intentionallyBlank: true },
+    { patterns: /\bcounty\b/,                                    value: '',            label: 'County', intentionallyBlank: true },
+    // URL fields must be claimed BEFORE the broad Location/Address fallback.
+    // getFieldHint includes the element id, and Workday names its website rows
+    // "webAddress-N--url" — the "Address" in that id matched /location|address/
+    // and wrote "Austin, TX, United States" into four required URL boxes, each
+    // then failing with "Invalid URL" (seen live on Visa). A bare "url" also has
+    // to match here, since the old pattern only knew portfolio/website.
     { patterns: /linkedin/,                                      value: resumeData.onlinePresence?.linkedinUrl || '', label: 'LinkedIn' },
     { patterns: /github/,                                        value: resumeData.onlinePresence?.githubUrl || '',   label: 'GitHub' },
-    { patterns: /portfolio|website|personal.?url/,               value: resumeData.onlinePresence?.portfolioUrl || '', label: 'Portfolio' },
+    { patterns: /portfolio|website|web.?address|personal.?url|\burl\b/, value: resumeData.onlinePresence?.portfolioUrl || '', label: 'Portfolio' },
+    // Deliberately broad, and therefore kept after every specific address/URL
+    // field above — it must never win over one of them.
+    { patterns: /location|address/,                              value: [loc.city, loc.state, loc.country].filter(Boolean).join(', '), label: 'Location' },
     { patterns: /salary|compensation|pay|expected/,              value: resumeData.commonQuestions?.expectedSalary || '', label: 'Expected Salary' },
     { patterns: /notice.?period/,                                 value: resumeData.commonQuestions?.noticePeriod || '', label: 'Notice Period' },
     { patterns: /start.?date|(?:ideal|preferred|target|expected|earliest|desired).*start.?date|when.*(?:can|could).*you.*start|available.*start|start.*availab/,
@@ -1119,7 +1162,7 @@ function buildFieldMappings(resumeData: any): Array<{ patterns: RegExp; value: s
 // single-field Refill — same rule set, same write path, just scoped differently.
 function matchPatternField(
   input: HTMLInputElement | HTMLTextAreaElement,
-  mappings: Array<{ patterns: RegExp; value: string; label: string }>
+  mappings: Array<{ patterns: RegExp; value: string; label: string; intentionallyBlank?: boolean }>
 ): FieldLogEntry {
   const hint = getFieldHint(input);
   const fieldLog: FieldLogEntry = {
@@ -1132,10 +1175,16 @@ function matchPatternField(
     reason: null,
   };
 
-  for (const { patterns, value, label } of mappings) {
+  for (const { patterns, value, label, intentionallyBlank } of mappings) {
     if (patterns.test(hint)) {
       if (!value) {
-        fieldLog.reason = `Pattern matched "${label}" but no value in resume`;
+        // Some mappings exist purely to CLAIM a field so a broader pattern below
+        // cannot grab it (Middle Name, Address Line 2, County). Leaving those
+        // blank is the correct outcome, not a failure — reporting it would put
+        // them in the sidebar's "Needs attention" list every single fill.
+        fieldLog.reason = intentionallyBlank
+          ? null
+          : `Pattern matched "${label}" but no value in resume`;
         logger.debug(`✗ No value — matched "${label}" — hint: "${hint.slice(0, 80)}"`);
         return fieldLog;
       }
@@ -1166,7 +1215,21 @@ function getStoredResumeData(): Promise<any> {
 }
 
 // Fill form fields based on form type detected
-function fillApplicationForm(resumeData: any): FillResult {
+// `overwriteExisting` decides whether a field that already has a value gets
+// rewritten. "Fill this application" passes true — the user's instruction is
+// that a full fill starts from scratch, and per-field control belongs to the
+// sidebar's Refill button.
+//
+// NOTE: this reverses the blanket skip added in 3d9353b ("Skip already-filled
+// fields — fixes Greenhouse overwrite"). That guard existed because the fill ran
+// BEFORE the resume PDF was attached, so the site's own autofill could land on
+// top of our values and we would fight it. runFill has since been reordered to
+// attach the PDF first and wait RESUME_AUTOFILL_SETTLE_MS, so our writes land
+// last and the original race is addressed by ordering rather than by refusing to
+// write. The motivating case for overwriting is Workday's "Autofill with Resume",
+// which pre-fills mangled dates and formatting that a fill must be able to
+// replace.
+function fillApplicationForm(resumeData: any, overwriteExisting = false): FillResult {
   const emptyResult: FillResult = { fields: [], jobTitle: '', company: '', boardType: detectBoardType(window.location.href) };
   const p = resumeData?.personal;
   if (!p) {
@@ -1198,11 +1261,24 @@ function fillApplicationForm(resumeData: any): FillResult {
 
   inputs.forEach((input) => {
     if ((input as HTMLInputElement).readOnly || input.disabled) return;
-    // Skip fields already filled by the page (e.g. Greenhouse auto-populates name/email/phone)
-    if (input.value.trim()) return;
+    // Fields already carrying a value are only skipped when this is not a
+    // from-scratch fill (see overwriteExisting above).
+    if (!overwriteExisting && input.value.trim()) return;
     // Skip React Select / custom-select typing inputs — these are handled by fillOpenEndedWithAI
     // via the known-field path. Filling them here with applyValueToField produces wrong text.
     if (input instanceof HTMLInputElement && isCustomSelectInput(input)) return;
+    // Work-experience / education / date-section fields belong to the Workday
+    // pass, which ran earlier in runFill. Left unguarded this pass overwrites
+    // them, because the hint is built partly from the element id: a per-job
+    // "...--location" matches the broad /location|address/ mapping and would get
+    // the applicant's HOME address, and "...--startDate-dateSectionMonth-input"
+    // matches /start.?date/ and would get a notice period like "2 weeks" written
+    // into a numeric month box. Only reachable since a full fill started
+    // overwriting already-filled inputs.
+    if (onWorkday && isWorkdayOwnedField(input)) {
+      logger.debug(`Skipping Workday-owned field — id: "${input.id}"`);
+      return;
+    }
     const hint = getFieldHint(input);
 
     // Skip reCAPTCHA and other system fields
@@ -1211,10 +1287,14 @@ function fillApplicationForm(resumeData: any): FillResult {
       return;
     }
 
-    // On Workday, skip country/state — these are cascading dropdowns that trigger
-    // API calls using the text value as an internal ID, crashing the form when wrong.
-    // Never filled to begin with, so there's nothing for Refill to target either —
-    // excluded by construction, not by a special case in the refill dispatcher.
+    // On Workday, the generic text pass skips country/state — but they ARE filled
+    // now, by the dedicated Workday pass that runs earlier in runFill() (see
+    // fillWorkdayCountryAndState). They are excluded here because they are not
+    // text inputs at all on Workday: they render as <button aria-haspopup="listbox">
+    // whose cascading behaviour needs Country written and settled before State.
+    // Writing them as plain text would put a display label where Workday expects
+    // an internal id and corrupt the form, which is what this guard originally
+    // existed to prevent. Refill targets for them come from the Workday pass.
     if (onWorkday && /\bcountry\b|\bstate\b|\bprovince\b/.test(hint)) {
       logger.debug(`Skipping Workday cascading dropdown — hint: "${hint.slice(0, 60)}"`);
       return;
@@ -1791,11 +1871,25 @@ async function fillOpenEndedWithAI(
           // submenu (e.g. LinkedIn under "Social Media/Job Board").
           filled = await activateNestedWorkdaySelect(el as HTMLInputElement, selectContainer, known.keywords, known.categoryKeywords);
         }
+        const fieldName = el.name || el.id || '';
+        // These are resolved inside the AI pass, which runs AFTER runFill's
+        // emit loop, so nothing here reached the sidebar — a known-field
+        // dropdown was filled (or missed) invisibly. Emit both outcomes so it
+        // appears like any other field, with a Refill target when we have one.
+        const knownRefillId = (isWorkdayPromptInput(el) && selectContainer)
+          ? registerNonAiRefillTarget({
+              kind: 'workday-prompt', el: el as HTMLInputElement, container: selectContainer,
+              keywords: known.keywords, categoryKeywords: known.categoryKeywords,
+            })
+          : undefined;
         if (filled) {
-          const fieldName = el.name || el.id || '';
-          result.fields.push({ fieldName, fieldType: 'select', fieldLabel: label, fieldHint: hint, filled: true, value: known.keywords[0], reason: `Known field: ${known.label}` });
+          result.fields.push({ fieldName, fieldType: 'select', fieldLabel: label, fieldHint: hint, filled: true, value: known.keywords[0], reason: `Known field: ${known.label}`, refillId: knownRefillId });
+          emitFillProgress({ type: 'field', filled: true, id: knownRefillId, label, value: known.keywords[0] });
         } else {
           logger.debug(`✗ Known-field: no matching option for "${known.label}" keywords="${known.keywords.join(', ')}"`);
+          const reason = `No option matched ${known.label} (${known.keywords.join(', ')})`;
+          result.fields.push({ fieldName, fieldType: 'select', fieldLabel: label, fieldHint: hint, filled: false, value: null, reason, refillId: knownRefillId });
+          emitFillProgress({ type: 'field', filled: false, id: knownRefillId, label, value: '', reason });
         }
         continue; // don't call AI for these fields
       }
@@ -2296,7 +2390,36 @@ async function runFill(
     const jobDescription: string = jobData?.description || '';
     const smsConsentPref = await getSmsConsentPref();
 
-    const result = fillApplicationForm(resumeData);
+    // Workday first: its Country/State cascade and repeating work/education
+    // blocks are shapes the generic pass cannot address at all (button-based
+    // selects, split date sections, dynamic block ids). Running it before the
+    // generic pass also means Country is settled before anything else touches
+    // the address block — changing Country clears State.
+    const workdayLogs: FieldLogEntry[] = [];
+    if (isWorkdayPage()) {
+      for (const w of await fillWorkdayApplication(resumeData)) {
+        const entry: FieldLogEntry = {
+          fieldName: w.fieldName, fieldType: w.fieldType, fieldLabel: w.fieldLabel,
+          fieldHint: '', filled: w.filled, value: w.value, reason: w.reason,
+        };
+        // Only fields we know the intended value for can be refilled; a date
+        // lives across several section inputs and has no single element, so it
+        // gets no refill target rather than a broken one.
+        if (w.el && w.desired) {
+          entry.refillId = registerNonAiRefillTarget(
+            w.fieldType === 'workday-select'
+              ? { kind: 'workday-select', el: w.el, value: w.desired }
+              : { kind: 'workday-text', el: w.el, value: w.desired },
+          );
+        }
+        workdayLogs.push(entry);
+      }
+    }
+
+    // A full "Fill this application" run overwrites; per-field Refill is how the
+    // user re-does a single field without touching the rest.
+    const result = fillApplicationForm(resumeData, true);
+    result.fields.push(...workdayLogs);
     const selectLogs = fillSelectElements(resumeData);
     result.fields.push(...selectLogs);
 
@@ -2305,14 +2428,22 @@ async function runFill(
     const buttonGroupLogs = await fillButtonGroups(resumeData, resumeText, jobDescription, result.company, smsConsentPref);
     result.fields.push(...buttonGroupLogs);
 
+    // Emit fields we could NOT fill as well as filled ones, so they reach the
+    // sidebar and get a Refill button — previously they were dropped entirely.
+    //
+    // But only report a MEANINGFUL failure. fillApplicationForm logs an entry for
+    // every candidate input on the page, most of which simply aren't ours to fill
+    // ("No matching pattern"): emitting those floods Needs attention with every
+    // untouched box, and worse, open-ended textareas would appear there AND again
+    // as filled once the AI pass (which runs after this loop) answers them.
     for (const f of result.fields) {
-      if (f.filled) {
-        emitFillProgress({
-          type: 'field', filled: true, id: f.refillId,
-          label: f.fieldLabel || f.fieldName || 'Field',
-          value: String(f.value || '').slice(0, 60),
-        });
-      }
+      if (!f.filled && (!f.reason || f.reason === 'No matching pattern')) continue;
+      emitFillProgress({
+        type: 'field', filled: f.filled, id: f.refillId,
+        label: f.fieldLabel || f.fieldName || 'Field',
+        value: f.filled ? String(f.value || '').slice(0, 60) : '',
+        reason: f.filled ? undefined : f.reason,
+      });
     }
 
     await fillOpenEndedWithAI(result, resumeData, resumeText, jobDescription);
@@ -2410,7 +2541,8 @@ async function refillField(id: number): Promise<void> {
   if (
     (target.kind === 'select' && !document.contains(target.el)) ||
     (target.kind === 'pattern-text' && !document.contains(target.el)) ||
-    (target.kind === 'button-group' && !document.contains(target.container))
+    (target.kind === 'button-group' && !document.contains(target.container)) ||
+    ((target.kind === 'workday-select' || target.kind === 'workday-text' || target.kind === 'workday-prompt') && !document.contains(target.el))
   ) {
     emitFillProgress({ type: 'field_update', id, status: 'unconfirmed', reason: 'Field no longer on page' });
     return;
@@ -2445,6 +2577,31 @@ async function refillField(id: number): Promise<void> {
     case 'button-group':
       fieldLog = (await fillButtonGroups(resumeData, resumeText, jobDescription, company, smsConsentPref, target.container))[0] || null;
       break;
+    case 'workday-prompt': {
+      // Mirror the original fill: flat match first, then the category drill-down.
+      let ok = await activateCustomSelect(target.el, target.container, target.keywords);
+      if (!ok && target.categoryKeywords) {
+        ok = await activateNestedWorkdaySelect(target.el, target.container, target.keywords, target.categoryKeywords);
+      }
+      fieldLog = {
+        fieldName: target.el.id || '', fieldType: 'select',
+        fieldLabel: target.el.id || 'Workday field', fieldHint: '',
+        filled: ok, value: ok ? target.keywords[0] : null,
+        reason: ok ? null : 'No matching option — choose it yourself',
+      };
+      break;
+    }
+    case 'workday-select':
+    case 'workday-text': {
+      const ok = await rewriteWorkdayField(target.el, target.value, target.kind);
+      fieldLog = {
+        fieldName: target.el.id || '', fieldType: target.kind,
+        fieldLabel: target.el.id || 'Workday field', fieldHint: '',
+        filled: ok, value: ok ? target.value : null,
+        reason: ok ? null : 'Workday did not accept the value — enter it yourself',
+      };
+      break;
+    }
   }
 
   if (fieldLog?.filled) {
