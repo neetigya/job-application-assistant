@@ -1,6 +1,37 @@
 # Job Application Assistant — Project Tasks
 
+## Next session — start here (2026-09-15)
+
+Workday fill was rewritten against a live Visa application and committed (see git
+log). The extension now fills My Information and most of My Experience. To resume:
+
+1. **Add the missing resume data** — Resume → Work History now has a **Location**
+   field and Resume → Education has a **Start Date**. Only job 1 has a location
+   saved; Workday marks Location required on every role, so jobs 2-4 block Save
+   and Continue until they are filled in. Same for education entry 2's start date.
+2. **Then push the Visa application to Review** (never submit). Remaining blocker
+   after the resume data is School / Field of Study — see Known Issues.
+3. **Re-test Greenhouse.** A full fill now overwrites already-filled fields,
+   which reverses the skip added in 3d9353b. Safe in principle (runFill attaches
+   the resume PDF first and waits for site autofill to settle) but unverified.
+4. Only the Visa tenant has been exercised. GM / Zendesk / NVIDIA are untouched.
+
+Live-testing setup: launch a fresh isolated Chrome profile with the extension
+loaded, log in by hand, then drive it over CDP. The profile must sit at a SHORT
+path — the session scratchpad is deep enough to break chrome.storage via Windows
+MAX_PATH, which silently disables all extension storage.
+
 ## In Progress / Known Issues
+
+- [ ] **Workday: education School / Field of Study cannot be filled.** Prompt
+      (typeahead) widgets whose lookup returns "No Items." for every query and
+      which reject free text on blur. Reported honestly as needing manual entry
+      rather than filled. Blocks Save and Continue on My Experience.
+      Beware a false positive: before the blur fix these reported filled with
+      aria-invalid="false" and only failed on the save round-trip.
+- [ ] **Workday: no multi-page auto-advance.** The fill handles whichever step is
+      on screen; it does not click Save and Continue between steps.
+- [ ] Verify the overwrite change on Greenhouse (see item 3 above).
 
 - [ ] Custom React date pickers (e.g. Greenhouse "Ideal start date in office") — controlled components ignore DOM value injection; user must select manually
 - [ ] Verify "hear about us" / referral source fills correctly on live forms (pattern added, not yet confirmed)
@@ -40,6 +71,33 @@ Second design pass (`design_handoff_settings_redesign/`) reviewed against the li
   2. **Full Smart Fill milestone** — the complete original spec (three-state model, read-back verification, ranked candidate list, both entry points). Needs the live-ATS spike first.
   3. **Icon + read-back, no candidate ranking** — on-page icon, plus an actual read-back check so false "filled" green checkmarks stop happening (the amber `unconfirmed` state), but the fix popup just offers regenerate/custom text rather than a ranked candidate list.
   Start the next session on Smart Fill by re-asking this scope question — don't assume an answer.
+
+## Completed — 2026-09-15 (Workday, live-verified against a real application)
+
+- [x] **Workday write mechanics.** A native-setter write plus input+change was
+      silently insufficient: fields passed client-side validation, then Save and
+      Continue rejected the step and every block came back aria-invalid. Fixed by
+      dispatching the full keystroke sequence (keydown/beforeinput/input/keyup/
+      change) plus a real blur — no trusted events needed, so it works from a
+      content script. Role descriptions and dates now survive the save.
+- [x] **Cascading Country -> State**, previously skipped outright. Changing
+      Country clears State and never restores it, so Country is written first and
+      skipped when already correct. Verified end-to-end through the extension.
+- [x] **"How Did You Hear About Us?"** now fills. The old implementation opened
+      the menu with a synthetic ArrowDown, measured live to return zero options,
+      so this field had never worked on Workday.
+- [x] **Work history and education** fill, including split month/year date
+      sections and dynamic non-sequential block ids.
+- [x] **Resume schema**: WorkHistory.location and Education.startDate added to
+      the builder — both required by Workday, both previously guessed.
+- [x] **Per-field Retry for fields that could not be filled.** They now reach the
+      sidebar at all (previously dropped), with a working Refill button.
+- [x] **Full fill overwrites** already-filled fields; per-field control moved to
+      the Refill button.
+- [x] Generic-pass corruption fixed: Middle Name got the surname; Address Line 2,
+      County and Workday's website URL rows got the home address; Phone Device
+      Type got the phone number ("Invalid id for field"); the AI pass wrote prose
+      into a dropdown.
 
 ## Completed
 
