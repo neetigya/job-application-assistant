@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Generic Wizard</title></head>
+<body style="font:14px system-ui;padding:24px;max-width:700px">
+<h1>Staff Engineer at Example Co</h1>
+
+<!-- No progressbar anywhere. A plain stepper marked with aria-current, which is
+     the most common generic wizard shape. -->
+<ol id="stepper" style="display:flex;gap:16px;list-style:none;padding:0">
+  <li>Your details</li><li>Experience</li><li>Questions</li>
+</ol>
+
+<form id="form"><div id="stepbody"></div></form>
+<button id="next" type="button" style="margin-top:16px">Continue</button>
+
+<script>
+const STEPS = [
+  { name: 'Your details', html: `
+    <label>First name<input id="first_name" name="first_name"></label><br>
+    <label>Last name<input id="last_name" name="last_name"></label><br>
+    <label>Email<input id="email" name="email"></label><br>
+    <label>Phone<input id="phone" name="phone"></label>` },
+  { name: 'Experience', html: `
+    <div id="jobs"></div>
+    <button id="addjob" type="button">Add another role</button>
+    <label>LinkedIn<input id="linkedin" name="linkedin"></label>` },
+  { name: 'Questions', html: `
+    <label>Website<input id="website" name="website"></label><br>
+    <label>City<input id="city" name="city"></label><br>
+    <label>Are you authorized to work?<input id="auth" name="auth"></label>` },
+];
+let step = 0, jobs = 0;
+function jobHtml(n){return `<fieldset><legend>Role ${n+1}</legend>
+  <label>Title<input id="job_title_${n}"></label>
+  <label>Company<input id="job_company_${n}"></label></fieldset>`;}
+function addJob(){document.getElementById('jobs').insertAdjacentHTML('beforeend', jobHtml(jobs++));}
+function render(){
+  const items = document.querySelectorAll('#stepper li');
+  items.forEach((li,i)=>{ if(i===step) li.setAttribute('aria-current','step'); else li.removeAttribute('aria-current'); });
+  document.getElementById('stepbody').innerHTML = STEPS[step].html;
+  if(step===1){ jobs=0; document.getElementById('jobs').innerHTML=''; addJob();
+    document.getElementById('addjob').addEventListener('click', addJob); }
+}
+document.getElementById('next').addEventListener('click',()=>{ if(step<STEPS.length-1){step++;render();} });
+render();
+window.__setStep=n=>{step=n;render();};
+window.__addJob=addJob;
+</script>
+</body></html>

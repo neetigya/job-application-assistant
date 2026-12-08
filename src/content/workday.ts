@@ -144,6 +144,19 @@ export function isWorkdayPromptInput(input: HTMLElement): boolean {
   return false;
 }
 
+// The typing input inside a <button aria-haspopup="listbox"> widget. Those
+// widgets are filled through the button (fillWorkdayQuestionSelects, Country/
+// State), so the generic custom-select pass must leave their inputs alone.
+export function isInsideWorkdayButtonSelect(input: HTMLElement): boolean {
+  if (!isWorkdayPage()) return false;
+  let node: Element | null = input.parentElement;
+  for (let depth = 0; depth < 4 && node; depth++) {
+    if (node.querySelector('button[aria-haspopup="listbox"]')) return true;
+    node = node.parentElement;
+  }
+  return false;
+}
+
 // Fields the Workday pass owns outright. The generic text pass must not touch
 // these: it matches on a hint built partly from the element id, so
 // "workExperience-N--location" hits the broad /location|address/ mapping and gets
@@ -466,6 +479,50 @@ export function detectWorkdayStep(): WorkdayStep {
   return 'unknown';
 }
 
+// Display names for the step keys above, so the sidebar can say "My Experience"
+// rather than "my-experience".
+const STEP_DISPLAY_NAME: Record<string, string> = {
+  'start-modal':           'Start your application',
+  'my-information':        'My Information',
+  'my-experience':         'My Experience',
+  'questions':             'Application Questions',
+  'voluntary-disclosures': 'Voluntary Disclosures',
+  'self-identify':         'Self Identify',
+  'review':                'Review',
+};
+
+/**
+ * Step name and position for the generic step watcher (see formSteps.ts).
+ *
+ * Workday is the best-case input for that watcher: its progress bar states the
+ * position outright ("current step 2 of 6") and names the step on the next
+ * line, so neither has to be inferred. Returns null off the apply flow, which
+ * sends formSteps.ts back to its generic heuristics.
+ */
+export function workdayStepLabel(): { label: string; index: number | null; total: number | null } | null {
+  if (!isWorkdayApplyFlow()) return null;
+
+  const step = detectWorkdayStep();
+  const label = STEP_DISPLAY_NAME[step] || null;
+
+  // Position comes from the progress bar when it is present. It is absent on a
+  // resumed draft, in which case the step name alone still identifies the page.
+  for (const bar of Array.from(document.querySelectorAll<HTMLElement>('[role="progressbar"]'))) {
+    const m = (bar.innerText || '').match(/current step (\d+) of (\d+)/i);
+    if (m) {
+      // Prefer the name printed next to the position over our own mapping — a
+      // tenant may rename a step, and the bar is what the user is looking at.
+      const lines = (bar.innerText || '').split('\n').map(l => l.trim()).filter(Boolean);
+      const idx = lines.findIndex(l => /current step \d+ of \d+/i.test(l));
+      const printed = idx >= 0 ? lines[idx + 1] : '';
+      const named = printed && printed.length <= 60 ? printed : label;
+      if (named) return { label: named, index: +m[1], total: +m[2] };
+    }
+  }
+
+  return label ? { label, index: null, total: null } : null;
+}
+
 export function isWorkdayApplyFlow(): boolean {
   return isWorkdayPage() && /\/apply(\/|$)/.test(window.location.pathname);
 }
@@ -743,11 +800,132 @@ export async function rewriteWorkdayField(
   return false;
 }
 
+// ── Question dropdowns (Application Questions, Disclosures, Self Identify) ───
+// Every "Select One" on these steps is a <button aria-haspopup="listbox">, not a
+// <select> and not an input, so none of the generic passes can see them. They
+// were left to the generic pass on the assumption it handled them, and a live
+// Visa Application Questions step (2026-11-02) filled zero of six dropdowns.
+//
+// Deciding WHAT to answer needs the resume, stored preferences and the AI —
+// all of which live in content.ts — so the caller supplies that as `resolve`.
+// This side only finds the questions, reads their options, and clicks.
+export type WorkdayQuestionResolver = (
+  question: string,
+  options: string[],
+) => Promise<{ keywords: string[]; reason: string } | null>;
+
+const PLACEHOLDER = /^(select one|select|--)?$/;
+
+// The question text for a button-select. label[for] is the normal case; the
+// button's own aria-label repeats the question but appends "Select One Required",
+// so it is only a fallback.
+function questionTextFor(button: HTMLElement): string {
+  const clean = (s: string | null | undefined) => (s || '')
+    .replace(/\*/g, '')
+    .replace(/\b(select one|required)\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (button.id) {
+    const lab = document.querySelector<HTMLElement>(`label[for="${CSS.escape(button.id)}"]`);
+    if (lab && clean(lab.innerText)) return clean(lab.innerText);
+  }
+  const labelledBy = (button.getAttribute('aria-labelledby') || '').split(/\s+/)
+    .map(id => document.getElementById(id))
+    .filter((n): n is HTMLElement => !!n && n !== button && !n.contains(button))
+    .map(n => clean(n.innerText))
+    .filter(Boolean);
+  if (labelledBy.length) return labelledBy.join(' ');
+
+  // Nearest ancestor holding exactly this one select and a label/legend.
+  let node: Element | null = button.parentElement;
+  for (let depth = 0; depth < 6 && node && node !== document.body; depth++) {
+    if (node.querySelectorAll('button[aria-haspopup="listbox"]').length > 1) break;
+    const lab = node.querySelector<HTMLElement>('label, legend');
+    if (lab && clean(lab.innerText)) return clean(lab.innerText);
+    node = node.parentElement;
+  }
+  return clean(button.getAttribute('aria-label'));
+}
+
+// Opens the button's listbox, reads its option labels, and closes it again.
+async function readButtonSelectOptions(button: HTMLElement): Promise<string[]> {
+  if (button.getAttribute('aria-expanded') !== 'true') {
+    button.click();
+    await sleep(700);
+  }
+  const listId = button.getAttribute('aria-controls');
+  const list = listId ? document.getElementById(listId) : null;
+  const options = list
+    ? Array.from(list.querySelectorAll<HTMLElement>('[role="option"]'))
+        .map(o => o.innerText.trim())
+        .filter(t => t && !PLACEHOLDER.test(norm(t)))
+    : [];
+  if (button.getAttribute('aria-expanded') === 'true') {
+    button.click();
+    await sleep(300);
+  }
+  return options;
+}
+
+export async function fillWorkdayQuestionSelects(resolve: WorkdayQuestionResolver): Promise<WorkdayFillLog[]> {
+  const logs: WorkdayFillLog[] = [];
+  const buttons = Array.from(document.querySelectorAll<HTMLElement>('button[aria-haspopup="listbox"]'))
+    .filter(b => {
+      const r = b.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) return false;
+      // Phone country-code pill and the address cascade are owned elsewhere.
+      if (/^(country|address|phoneNumber)--/.test(b.id)) return false;
+      // Only empty ones: never overwrite an answer the user already chose.
+      return PLACEHOLDER.test(norm(b.innerText));
+    });
+
+  for (const button of buttons) {
+    const question = questionTextFor(button);
+    if (!question) continue;
+
+    const options = await readButtonSelectOptions(button);
+    if (!options.length) {
+      logs.push({
+        fieldName: button.id, fieldLabel: question.slice(0, 80), fieldType: 'workday-select',
+        filled: false, value: null, reason: 'Could not open this dropdown', el: button,
+      });
+      continue;
+    }
+
+    const decision = await resolve(question, options);
+    if (!decision) {
+      logs.push({
+        fieldName: button.id, fieldLabel: question.slice(0, 80), fieldType: 'workday-select',
+        filled: false, value: null, reason: 'No stored answer for this question — choose it yourself', el: button,
+      });
+      continue;
+    }
+
+    let ok = false;
+    for (const kw of decision.keywords) {
+      ok = await pickWorkdayButtonSelect(button, kw);
+      if (ok) break;
+    }
+    const chosen = ok ? button.innerText.trim() : null;
+    logs.push({
+      fieldName: button.id, fieldLabel: question.slice(0, 80), fieldType: 'workday-select',
+      filled: ok, value: chosen,
+      reason: ok ? decision.reason : `No option matched (${decision.keywords.join(', ')}) among: ${options.join(' / ')}`,
+      el: button, desired: chosen || undefined,
+    });
+  }
+  return logs;
+}
+
 // Single entry point content.ts calls. Dispatches on whichever step the user is
 // actually looking at — they may have arrived by any route (Autofill with
 // Resume, Apply Manually, Use My Last Application, or a resumed draft), so
 // nothing here assumes this extension drove the entry modal.
-export async function fillWorkdayApplication(resumeData: any): Promise<WorkdayFillLog[]> {
+export async function fillWorkdayApplication(
+  resumeData: any,
+  resolveQuestion?: WorkdayQuestionResolver,
+): Promise<WorkdayFillLog[]> {
   let step = detectWorkdayStep();
 
   if (step === 'start-modal') {
@@ -758,9 +936,14 @@ export async function fillWorkdayApplication(resumeData: any): Promise<WorkdayFi
   switch (step) {
     case 'my-information': return fillWorkdayMyInformation(resumeData);
     case 'my-experience': return fillWorkdayExperience(resumeData);
-    // Questions / disclosures / self-identify are ordinary inputs and selects —
-    // the generic pass and the AI pass already handle those better than a
-    // Workday-specific path would. Review must never be auto-filled or advanced.
+    // Their dropdowns are button-selects the generic pass cannot see; any plain
+    // text/textarea questions on these steps are still left to the generic and
+    // AI passes.
+    case 'questions':
+    case 'voluntary-disclosures':
+    case 'self-identify':
+      return resolveQuestion ? fillWorkdayQuestionSelects(resolveQuestion) : [];
+    // Review must never be auto-filled or advanced.
     default: return [];
   }
 }

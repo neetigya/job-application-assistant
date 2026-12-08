@@ -1,25 +1,63 @@
 # Job Application Assistant — Project Tasks
 
-## Next session — start here (2026-09-15)
+## Latest session (2026-11-03) — Cover letter: PDF attach, shorter ATS letter, sidebar Download
 
-Workday fill was rewritten against a live Visa application and committed (see git
-log). The extension now fills My Information and most of My Experience. To resume:
+Built + live-tested on 3 fixtures (Claude API mocked). **Uncommitted.**
 
-1. **Add the missing resume data** — Resume → Work History now has a **Location**
-   field and Resume → Education has a **Start Date**. Only job 1 has a location
-   saved; Workday marks Location required on every role, so jobs 2-4 block Save
-   and Continue until they are filled in. Same for education entry 2's start date.
-2. **Then push the Visa application to Review** (never submit). Remaining blocker
-   after the resume data is School / Field of Study — see Known Issues.
-3. **Re-test Greenhouse.** A full fill now overwrites already-filled fields,
-   which reverses the skip added in 3d9353b. Safe in principle (runFill attaches
-   the resume PDF first and waits for site autofill to settle) but unverified.
-4. Only the Visa tenant has been exercised. GM / Zendesk / NVIDIA are untouched.
+- **Fill order:** type into a visible/revealed box ("Enter manually") → attach PDF →
+  attach .txt → otherwise leave unattached and surface in sidebar. Dropbox/Drive never clicked.
+- **File = full letter** (name + contact line, date, "Dear <Company> Hiring Team,", body,
+  sign-off); typed-in boxes get body only. PDF built in memory by a no-dependency writer in
+  `src/utils/coverLetterFile.ts` — no temp file on disk, nothing to clean up.
+- **Prompt:** 150–220 words, 3 short paragraphs, mirrors the JD's exact skill/tool wording
+  (`background.ts` `generateCoverLetter`).
+- **Sidebar:** every auto-filled letter shows in Workspace with where it went + Download PDF /
+  Copy / Revise (`showCoverLetter` message). Switches tab only when user must act. Auto-fill no
+  longer overwrites the clipboard.
+- **Bug fixed:** `isInCoverLetterSection` rejected every cover-letter field on forms that also
+  have a Resume section (i.e. nearly all), so the cover-letter step silently did nothing.
+- **Next:** live-test on a real Ashby (upload-only) and Greenhouse (Enter manually) posting;
+  then decide whether to commit cover-letter files separately from the older uncommitted work.
 
-Live-testing setup: launch a fresh isolated Chrome profile with the extension
-loaded, log in by hand, then drive it over CDP. The profile must sit at a SHORT
-path — the session scratchpad is deep enough to break chrome.storage via Windows
-MAX_PATH, which silently disables all extension storage.
+## Next session — start here (2026-09-17)
+
+Multi-page step detection was built and live-tested today (see the completed
+entry below). Still **nothing is committed** — the working tree now also carries
+`src/content/formSteps.ts` (new), `src/sidebar/*`, `test/multipage/` (new) on top
+of the uncommitted 2026-09-15 cross-frame work.
+
+To resume:
+
+1. **Re-test on the live Palo Alto Workday application**
+   (`paloaltonetworks.wd5.myworkdayjobs.com`). Step 1 → step 2 should now raise a
+   "New page detected · My Experience · Step 2 of 6" banner with a **Fill this
+   page** button. This is the one thing the synthetic harness cannot prove: it
+   mimics Workday's progress bar and id shapes, but only a real tenant settles
+   whether the render timing fits the 800 ms quiet window.
+2. **The original "Refill does nothing on page 2" report is NOT root-caused.**
+   Read that as an open question, not a fixed bug — see Known Issues.
+3. Then commit the whole accumulated working tree.
+4. Still open from before, untouched today: Greenhouse Country / Location (City)
+   React-Selects; re-test Greenhouse standalone and Ashby against the
+   custom-select fix; add Work History location for jobs 2-4 and Education 2
+   start date; push the Visa application to Review. GM / Zendesk / NVIDIA
+   unexercised.
+
+Live-testing setup: `test/multipage/` now holds a working, re-runnable harness
+(see its README). The Chrome profile must sit at a SHORT path — the session
+scratchpad is deep enough to break chrome.storage via Windows MAX_PATH, which
+silently disables all extension storage. If you add a `page.route()` handler, let
+`chrome-extension://` URLs `continue()`; aborting them kills the sidebar's own
+bundle and looks exactly like messages never being sent (cost an hour today).
+
+Two verification rules from 2026-09-15, still worth keeping:
+- **Never trust the fill's own "filled" count** — read the DOM back. A
+  React-Select reports filled while showing nothing, and its typing input stays
+  empty even on success (the choice is painted into a sibling
+  `[class*="singleValue"]` div), so `input.value` is the wrong probe for those.
+- **Find the ATS frame by content, not URL** — `frames().find(url.includes(...))`
+  can hand back a stale or duplicate frame after the form re-renders. Probe each
+  frame for a known field instead.
 
 ## In Progress / Known Issues
 
@@ -29,13 +67,182 @@ MAX_PATH, which silently disables all extension storage.
       rather than filled. Blocks Save and Continue on My Experience.
       Beware a false positive: before the blur fix these reported filled with
       aria-invalid="false" and only failed on the save round-trip.
+- [ ] **"Refill did nothing" on Workday step 2 — cause never established.**
+      Reported live 2026-09-17 on the Palo Alto Networks tenant: step 1 filled
+      cleanly, step 2's Refill button appeared to do nothing at all. The whole
+      path was read through (sidebar button → sidebarHost → background relay →
+      every frame → runFill) and no defect was found that explains it; the
+      button, the listener, the storage key and the built bundles all check out.
+      Two structural weaknesses were fixed as a result (see the completed entry),
+      and the failure can no longer be silent — but **do not record this as
+      fixed**. If it recurs, the sidebar now names the failure, and that message
+      is the next clue.
 - [ ] **Workday: no multi-page auto-advance.** The fill handles whichever step is
-      on screen; it does not click Save and Continue between steps.
+      on screen; it does not click Save and Continue between steps. Detection now
+      exists (formSteps.ts) but advancing is still deliberately the user's call.
 - [ ] Verify the overwrite change on Greenhouse (see item 3 above).
+- [ ] **Greenhouse Country / Location (City) do not stick.** Both are React-Select
+      widgets. The fill reports them filled and `formLogs` records a value, but
+      the form still shows them empty afterwards — same controlled-component
+      write problem as the date pickers below. The sidebar does report them
+      correctly under "Needs attention", so this is a real gap rather than a
+      false green check. Location additionally logs `No option matched City
+      (Austin)`, so the option-matching may be a second, separate problem.
+      Confirmed live on MongoDB/Greenhouse 2026-09-15.
+- [ ] **EEO dropdowns unverified.** Gender / Gender Identity / Race /
+      Hispanic-Latino / Veteran / Disability logged "No matching pattern" on the
+      MongoDB form, but the test resume had no compliance data. Re-run with a
+      real profile before concluding anything.
 
 - [ ] Custom React date pickers (e.g. Greenhouse "Ideal start date in office") — controlled components ignore DOM value injection; user must select manually
 - [ ] Verify "hear about us" / referral source fills correctly on live forms (pattern added, not yet confirmed)
 - [ ] Resume-only answering: when no JD is active, use smarter resume-only prompt (mentioned as future work)
+
+## Completed — Multi-page step detection (2026-09-17)
+
+- [x] **The extension now notices when an application moves to a new page.**
+  New `src/content/formSteps.ts`. A fill used to be one-shot, anchored to
+  whatever was on screen; advance a step and the sidebar kept showing the
+  previous page's results with no way to say "this is a new page". Two things
+  make this harder than watching the URL: wizard steps usually do not change it
+  (Workday stays on `/apply/applyManually` for all six steps), and React
+  re-renders constantly, so "the DOM changed" is not a signal.
+  A step is therefore identified by a *signature* — the page's own step label
+  where it exposes one, a fingerprint of which fields exist where it doesn't —
+  and a change only counts once the DOM has been quiet for 800 ms
+  (MutationObserver on `<body>`, plus wrapped `pushState`/`replaceState` and
+  popstate/hashchange for wizards that do route). Our injected UI hangs off
+  `<html>`, so the watcher never triggers itself, and it is paused for the
+  duration of a fill and re-baselined afterwards, so the fill's own writes are
+  never mistaken for a page change.
+  Label resolution is generic and ordered: `aria-current="step"` → a progressbar
+  that names itself → a stepper list with an active item → a heading *inside the
+  form* (a heading outside it is the job title, constant across every step).
+  Position falls back to counting siblings. Workday injects its own provider
+  (`workdayStepLabel`) because its progress bar states both outright.
+
+- [x] **"Fill this page".** A new-page banner in the sidebar's Fill progress tab
+  naming the step ("My Experience · Step 2 of 6 · 17 fields"), and — when the
+  sidebar is closed — a small dismissible on-page pill, one per step, so the
+  prompt is not invisible to someone who keeps the panel shut. Neither
+  auto-fills: Review must never be filled or advanced automatically.
+  The resume PDF is re-attached only when *that step* has an empty file input,
+  which is what Workday actually needs (My Experience asks for it, step 1 does
+  not) — previously "attach the PDF" was a property of the whole fill.
+
+- [x] **Where the button appears** (screenshots: `test/multipage/shot-banner.png`,
+  `shot-pill.png`). Sidebar: top of the **Fill progress** tab, replacing the
+  previous page's stale results; the sidebar auto-switches to that tab on
+  detection, except while the user is typing in Workspace, where it shows a dot
+  on the tab instead of yanking the panel away. On-page: a dark pill bottom-right,
+  only when the sidebar is closed, once per step, auto-dismissed after 15 s.
+  Caught while documenting this: the pill hardcoded `attachPdf: false` while the
+  sidebar button decided per step, so on Workday's **My Experience** — the one
+  step that wants the resume upload — the pill would have skipped attaching the
+  PDF. Both paths now share the same rule.
+
+- [x] **Per-step results.** Each step keeps its own record; finished steps
+  collapse into an "Earlier pages" strip, and returning to a filled step restores
+  that step's field list instead of re-prompting. Caught by the harness: without
+  the restore, the panel came back completely empty, with no Refill button.
+
+- [x] **Removed the service-worker round-trip for the top frame.** sidebarHost is
+  part of the same content-script bundle as the fill, so a sidebar click now
+  calls it in-process and only *child* frames go through the background relay
+  (`excludeTop` stops the top frame double-filling). That hop was the one link in
+  the chain with no error path — its callback exists purely to consume
+  `lastError` — so a service worker that failed to wake, or a context invalidated
+  by an extension reload, made the button do nothing with nothing logged.
+
+- [x] **Silence is now impossible.** The sidebar arms a 2.5 s acknowledgement
+  timer on every trigger and reports "The page didn't respond" if no frame picks
+  it up; `runFill` emits a `complete` event from its catch block, so a throw can
+  no longer leave the panel spinning; and a fill that matched nothing says so.
+
+- [x] **Type checking restored.** `npx tsc --noEmit` had 18 errors, all one root
+  cause: @types/chrome 0.1.x made `storage.get` generic (`get<T = …>`) and
+  inferred `T` as `{}` wherever the callback parameter was unannotated, making
+  every property access an error. The build never caught it because ts-loader
+  runs `transpileOnly`. Fixed by naming the stored shape at each call site;
+  `npm run typecheck` now exists so it stays at zero.
+
+  **Live verification (2026-09-17)** — 19 checks across two wizard shapes, all
+  passing, all read back out of the live DOM: a Workday-shaped wizard served at a
+  real `myworkdayjobs.com` host, and a generic `aria-current` stepper on an
+  unknown ATS host. Covers detection without a URL change, the on-page pill, the
+  sidebar banner and its step/position text, "Fill this page" actually filling,
+  the history strip, not re-prompting on a revisited step, the no-pickup error
+  path, and — importantly — that clicking "Add Another" on a repeating section
+  does **not** read as a new page. Harness kept at `test/multipage/`.
+  **Not yet run against a real Workday tenant** — see "Next session".
+
+## Completed — Cross-frame fill + custom-select misclassification (2026-09-15)
+
+- [x] **Fill never left the main frame — iframed ATS forms filled nothing.**
+  Reported live: on `mongodb.com/careers/jobs/8065483` the console showed
+  `Filled 0/1 fields` and the form stayed empty. MongoDB embeds the whole
+  Greenhouse application as `#grnhse_iframe` → `job-boards.greenhouse.io`. All 34
+  fields live in that child frame; the top document holds one stray input, which
+  is the `1`. The fill was main-frame-only by construction: `popup.ts` sent
+  `fillForm` with `{ frameId: 0 }`, and the sidebar dispatched `jae_fill_triggered`
+  as a `window` CustomEvent, which cannot cross a frame boundary. (`emitFillProgress`
+  already posted to `window.top`, so progress *reporting* had been built for
+  iframes all along — only triggering had not.)
+  Fix: the trigger now reaches every frame. `popup.ts` drops `frameId`; the
+  sidebar's Fill / Reupload / Refill go through a new background relay
+  (`jae_fill_broadcast` / `jae_reupload_broadcast` / `jae_refill_broadcast`),
+  which re-sends to all frames via `chrome.tabs.sendMessage` with no `frameId`.
+  Refill is safe to broadcast because `refillRegistry` is per-frame — only the
+  frame that filled a field knows its id. New `isFillableFrame()` lets each frame
+  decide whether it holds the form: noise frames (reCAPTCHA, analytics pixels)
+  are excluded by URL, a frame needs 3+ candidate fields, and the top frame
+  stands down below that threshold when it contains a large non-noise iframe —
+  otherwise both frames fill and the sidebar gets two competing `complete` events.
+  Job data still comes from the top frame and rides along in the message, since
+  an embedded ATS frame cannot see the posting; the sidebar path now prefers the
+  JD the user explicitly captured over the scraped one (it previously passed
+  `null` job data entirely).
+
+- [x] **Every plain text field on a Greenhouse form was skipped as a "custom select".**
+  Found while verifying the above — and this one is NOT MongoDB-specific, it
+  would fire on any form that puts a React-Select near a text input.
+  `isCustomSelectInput` walks up 8 ancestors and calls
+  `ancestor.querySelector('[class*="indicator"]')`, which searches the ancestor's
+  whole subtree — so once the walk reached a shared row wrapper it matched a
+  *neighbouring* field's dropdown arrow. Live evidence: `first_name`, `last_name`,
+  `email` matched a `select__indicators` div 3 levels up belonging to the Country
+  dropdown; `phone` matched at depth 4. Name, email, phone, LinkedIn, GitHub and
+  Website were all silently skipped, never even reaching the fill log.
+  Fix: the walk now stops at the first ancestor wrapping more than one field
+  (`countOwnFields`), since a genuine custom select wraps exactly one input.
+  Hidden inputs are excluded from that count — React Select renders one next to
+  its visible input to carry the submitted value. `findCustomSelectContainer`
+  got the same guard so it cannot return a shared wrapper and click the wrong
+  dropdown.
+
+- [x] **Generic job extraction: empty company, polluted title.**
+  Console read `Detected job: Senior Software EngineerAtlanta; Austin; ... Washington DC at `.
+  `extractGenericJob` hardcoded `company: ''`, so every non-ATS careers site
+  produced a nameless job and the AI answer prompts were built without the
+  employer's name. The title fell through to `getText('h1')`, whose `textContent`
+  swept in all 17 location chips nested in MongoDB's h1.
+  Fix: company now reads JSON-LD `hiringOrganization` → `og:site_name` →
+  `application-name` → a hostname fallback; title prefers `og:title`, then the
+  h1's own first text run (`firstTextLeaf`) before the whole subtree. JSON-LD
+  parsing now scans **all** `ld+json` blocks and `@graph` entries instead of only
+  the first script — MongoDB's first block is not a JobPosting at all, so the
+  structured-data path was being missed even where it existed. Console now reads
+  `Detected job: Senior Software Engineer at MongoDB`.
+
+  **Live verification (2026-09-15)** — fresh Chrome profile, extension loaded,
+  dummy resume seeded, real MongoDB posting. Values read back out of the live DOM
+  rather than trusted from the fill's own count: First Name, Last Name, Email,
+  Phone, Website, LinkedIn, GitHub all populated, plus "How did you learn about
+  this job? = LinkedIn" and sponsorship = No. `Filled 0/1` became **11/23**, via
+  both the popup path and the sidebar path, with progress streaming correctly
+  from the iframe up to the top-frame sidebar. Not yet tried with the real
+  resume, and not yet tried on any board other than MongoDB/Greenhouse — see
+  "Next session" above.
 
 ## In Progress — Design Handoff (2026-08-06)
 

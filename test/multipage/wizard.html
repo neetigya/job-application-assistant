@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Test Wizard</title>
+<style>body{font:14px system-ui;padding:24px;max-width:700px}label{display:block;margin:10px 0 3px}
+input,textarea{width:100%;padding:6px;font:inherit}button{margin-top:16px;padding:8px 16px}</style>
+</head><body>
+<h2 id="jobtitle">Principal Software Engineer - Frontend</h2>
+
+<!-- Workday's progress bar: "current step N of 6" then the step name on the next line -->
+<div role="progressbar" id="bar" aria-valuenow="1" aria-valuemax="6"></div>
+
+<form id="form"><div id="stepbody"></div></form>
+<button id="next" type="button">Save and Continue</button>
+
+<script>
+const STEPS = [
+  { name: 'My Information', html: `
+    <h2>My Information</h2>
+    <label for="name--legalName--firstName">First Name</label>
+    <input id="name--legalName--firstName" name="firstName">
+    <label for="name--legalName--lastName">Last Name</label>
+    <input id="name--legalName--lastName" name="lastName">
+    <label for="email">Email Address</label>
+    <input id="email" name="email">
+    <label for="phone-number">Phone Number</label>
+    <input id="phone-number" name="phone">
+    <label for="addressLine1">Address Line 1</label>
+    <input id="addressLine1" name="address">
+    <label for="city">City</label>
+    <input id="city" name="city">` },
+  { name: 'My Experience', html: `
+    <h2>My Experience</h2>
+    <div id="workblocks"></div>
+    <button id="addwork" type="button">Add Another</button>
+    <label for="resumeUpload">Resume</label>
+    <input id="resumeUpload" type="file">
+    <label for="linkedin">LinkedIn</label>
+    <input id="linkedin" name="linkedin">` },
+  { name: 'Application Questions', html: `
+    <h2>Application Questions</h2>
+    <label for="q1">Are you legally authorized to work in the United States?</label>
+    <input id="q1" name="q1">
+    <label for="q2">Will you now or in the future require sponsorship?</label>
+    <input id="q2" name="q2">
+    <label for="q3">Website</label>
+    <input id="q3" name="website">` },
+];
+
+let step = 0;
+let workCount = 0;
+
+function workBlockHtml(n) {
+  // Workday's non-sequential dynamic block ids
+  const p = `workExperience-${n * 27 + 10}--`;
+  return `<fieldset><legend>Work Experience ${n + 1}</legend>
+    <label for="${p}jobTitle">Job Title</label><input id="${p}jobTitle">
+    <label for="${p}companyName">Company</label><input id="${p}companyName">
+    <label for="${p}location">Location</label><input id="${p}location">
+    <label for="${p}roleDescription">Role Description</label><textarea id="${p}roleDescription"></textarea>
+  </fieldset>`;
+}
+
+function addWorkBlock() {
+  document.getElementById('workblocks').insertAdjacentHTML('beforeend', workBlockHtml(workCount++));
+}
+
+function render() {
+  document.getElementById('bar').innerText = `current step ${step + 1} of 6\n${STEPS[step].name}`;
+  document.getElementById('bar').setAttribute('aria-valuenow', String(step + 1));
+  document.getElementById('stepbody').innerHTML = STEPS[step].html;
+  if (step === 1) {
+    workCount = 0;
+    document.getElementById('workblocks').innerHTML = '';
+    addWorkBlock();
+    document.getElementById('addwork').addEventListener('click', addWorkBlock);
+  }
+  // SPA-style: no navigation, URL untouched — exactly what Workday does
+}
+
+document.getElementById('next').addEventListener('click', () => {
+  if (step < STEPS.length - 1) { step++; render(); }
+});
+render();
+window.__setStep = (n) => { step = n; render(); };
+window.__addWork = addWorkBlock;
+</script>
+</body></html>

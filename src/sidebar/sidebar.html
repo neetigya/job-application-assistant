@@ -75,6 +75,23 @@
         </button>
       </div>
 
+      <!-- New-page banner — shown when the application advances to a step that
+           hasn't been filled yet (see formSteps.ts). Takes over from the stale
+           results of the previous step, which move into #fill-steps-strip. -->
+      <div id="fill-newpage" style="display:none;">
+        <div class="newpage-eyebrow">New page detected</div>
+        <div class="newpage-title" id="newpage-title"></div>
+        <div class="newpage-sub" id="newpage-sub"></div>
+        <button class="btn-primary full-width" id="fill-page-btn">Fill this page</button>
+      </div>
+
+      <!-- Per-step history for a multi-page application -->
+      <div id="fill-steps-strip" style="display:none;"></div>
+
+      <!-- Surfaces a fill that never started or threw, instead of leaving the
+           panel spinning with no explanation -->
+      <div id="fill-error" style="display:none;"></div>
+
       <!-- Progress summary -->
       <div id="fill-progress-bar" class="hidden">
         <div id="fill-count-row">

@@ -2,6 +2,8 @@
 // All Claude API calls go via postMessage to the content script → background.
 // Never calls the Claude API directly.
 
+import { buildLetterHeader, buildFullLetterText, buildLetterPdf, coverLetterFilename } from '../utils/coverLetterFile';
+
 const MSG_DOWN = 'JAE_SIDEBAR';
 const MSG_UP   = 'JAE_SIDEBAR_REQ';
 
@@ -19,6 +21,7 @@ let jdHistory: JDEntry[]      = [];
 let activeJdId: string | null = null;
 let hasResume  = false;
 let resumeText = '';
+let resumeData: any = null; // raw stored resume, for the cover letter file header
 let currentPageUrl = '';
 let reqCounter = 0;
 let pendingReqId: number | null = null;
@@ -235,8 +238,26 @@ interface GenContext {
   jobDescription: string;
   companyName:    string;
   resumeContent:  string;
+  kind?:          'answer' | 'coverLetter'; // coverLetter cards get a Download PDF button
+  placement?:     string;                   // where auto-fill put it, e.g. "Attached to the page as .pdf"
 }
 interface AnswerVersion { label: string; text: string; }
+
+// Download the full letter (header + salutation + body + sign-off) as a PDF,
+// same layout as the file auto-fill attaches. Built in memory, saved through the
+// browser's normal download flow.
+function downloadCoverLetterPdf(body: string, companyName: string): void {
+  const header = buildLetterHeader(resumeData);
+  const pdf = buildLetterPdf(buildFullLetterText(body, header, companyName), { boldFirstLine: !!header.name });
+  const url = URL.createObjectURL(new Blob([pdf as BlobPart], { type: 'application/pdf' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = coverLetterFilename(header, companyName, 'pdf');
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
 
 let lastGenContext: GenContext | null = null;
 let originalVersion: AnswerVersion | null = null;
@@ -269,7 +290,20 @@ function buildVersionCard(label: string, text: string): HTMLElement {
   });
 
   head.appendChild(labelEl);
-  head.appendChild(copyBtn);
+  const btns = document.createElement('span');
+  btns.className = 'version-card-btns';
+  if (lastGenContext?.kind === 'coverLetter') {
+    const dlBtn = document.createElement('button');
+    dlBtn.className = 'sm-btn';
+    dlBtn.textContent = 'Download PDF';
+    dlBtn.addEventListener('click', () => {
+      downloadCoverLetterPdf(text, lastGenContext?.companyName || '');
+      flashBtn(dlBtn, 'Saved');
+    });
+    btns.appendChild(dlBtn);
+  }
+  btns.appendChild(copyBtn);
+  head.appendChild(btns);
 
   const textEl = document.createElement('div');
   textEl.className = 'version-text';
@@ -284,6 +318,14 @@ function renderVersions(): void {
   const list = $('versions-list');
   list.innerHTML = '';
 
+  if (lastGenContext?.placement) {
+    const note = document.createElement('div');
+    note.className = 'result-placement';
+    note.textContent = `Cover letter · ${lastGenContext.placement}` +
+      (lastGenContext.companyName ? ` · ${lastGenContext.companyName}` : '');
+    list.appendChild(note);
+  }
+
   if (originalVersion) list.appendChild(buildVersionCard('Original', originalVersion.text));
   revisionVersions.forEach(v => list.appendChild(buildVersionCard(v.label, v.text)));
 
@@ -297,7 +339,7 @@ function setReviseStatus(msg: string, kind: 'error' | 'loading' | ''): void {
   el.classList.toggle('hidden', !msg);
 }
 
-function showResult(text: string, ctx: GenContext): void {
+function showResult(text: string, ctx: GenContext, opts: { copy?: boolean } = {}): void {
   const clean = cleanGeneratedText(text);
   const sec = $('result-section');
 
@@ -311,7 +353,8 @@ function showResult(text: string, ctx: GenContext): void {
   sec.classList.remove('hidden');
   renderVersions();
   sec.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  copyToClipboard(clean);
+  // Auto-fill results don't hijack the clipboard; only user-initiated generations copy.
+  if (opts.copy !== false) copyToClipboard(clean);
 }
 
 async function runRevise(): Promise<void> {
@@ -499,6 +542,7 @@ async function runGenerate(type: 'answer' | 'coverLetter'): Promise<void> {
     jobDescription: active?.jobDescription || '',
     companyName:    active?.company || '',
     resumeContent:  resumeText,
+    kind:           type,
   });
 }
 
@@ -510,6 +554,7 @@ function switchTab(tab: 'workspace' | 'fields'): void {
     const panel = document.getElementById(`panel-${t}`)!;
     panel.style.display = t === tab ? 'flex' : 'none';
   });
+  if (tab === 'fields') document.getElementById('tab-btn-fields')!.classList.remove('has-attention');
 }
 
 // ── Fill progress (new grouped layout) ───────────────────────────────────────
@@ -528,6 +573,178 @@ const allFillEntries: FillFieldEntry[] = [];
 const thinkingEntries = new Map<string, HTMLElement>();
 let lastFillCounts = { filled: 0, total: 0 };
 let fillComplete = false;
+
+// ── Multi-page applications ───────────────────────────────────────────────────
+// A wizard's steps each get their own record, so advancing a page no longer
+// leaves the panel showing the previous page's results as if they were current.
+// content.ts identifies steps (see formSteps.ts) and tags every fill event with
+// the step it belongs to.
+
+interface StepInfo {
+  key: string;
+  label: string;
+  index: number | null;
+  total: number | null;
+  fieldCount: number;
+  needsResumeUpload: boolean;
+}
+
+interface StepRecord extends StepInfo {
+  filled: number;
+  totalFields: number;
+  done: boolean;
+  /** What this step's field list looked like, so going back can restore it. */
+  entries: FillFieldEntry[];
+}
+
+const stepHistory = new Map<string, StepRecord>();
+let currentStep: StepInfo | null = null;   // the step a fill is running/ran against
+let pendingStep: StepInfo | null = null;   // detected, not filled yet
+
+// A fill trigger is fire-and-forget across frames, so the only proof it landed
+// is a 'fillStart' coming back. Without this, a trigger that never reached the
+// page looks exactly like one that ran and found nothing.
+const TRIGGER_ACK_MS = 2500;
+let ackTimer: ReturnType<typeof setTimeout> | null = null;
+
+function stepInfoFrom(data: any): StepInfo | null {
+  if (!data?.stepKey) return null;
+  return {
+    key:               data.stepKey,
+    label:             data.stepLabel || 'This page',
+    index:             data.stepIndex ?? null,
+    total:             data.stepTotal ?? null,
+    fieldCount:        data.fieldCount ?? 0,
+    needsResumeUpload: !!data.needsResumeUpload,
+  };
+}
+
+function stepPosition(s: StepInfo): string {
+  if (s.index && s.total) return `Step ${s.index} of ${s.total}`;
+  if (s.index) return `Step ${s.index}`;
+  return '';
+}
+
+function showFillError(message: string): void {
+  const el = $('fill-error');
+  el.textContent = message;
+  el.style.display = '';
+}
+
+function clearFillError(): void {
+  $('fill-error').style.display = 'none';
+}
+
+function armTriggerAck(): void {
+  if (ackTimer) clearTimeout(ackTimer);
+  ackTimer = setTimeout(() => {
+    ackTimer = null;
+    showFillError('The page didn\'t respond. Reload the tab and try again.');
+    ($('refill-btn') as HTMLButtonElement).disabled = false;
+    ($('fill-page-btn') as HTMLButtonElement).disabled = false;
+  }, TRIGGER_ACK_MS);
+}
+
+function clearTriggerAck(): void {
+  if (ackTimer) { clearTimeout(ackTimer); ackTimer = null; }
+}
+
+/** The application moved to a page we haven't filled. Offer to fill it. */
+function handleStepChange(data: any): void {
+  const step = stepInfoFrom(data);
+  if (!step) return;
+
+  // A step we've already filled and come back to. Don't offer to redo the work —
+  // put that step's own results back on screen instead. Without restoring them
+  // the panel is left blank: the banner for the step we just left cleared the
+  // feed and hid the Refill/Reupload row, and nothing brought them back.
+  const known = stepHistory.get(step.key);
+  if (data.alreadyFilled || known?.done) {
+    pendingStep = null;
+    renderNewPageBanner();
+    if (known) {
+      currentStep = step;
+      allFillEntries.length = 0;
+      allFillEntries.push(...known.entries);
+      lastFillCounts = { filled: known.filled, total: known.totalFields };
+      fillComplete = true;
+      setFillEmptyState(false);
+      $('fill-feed-header').textContent = `${known.label} — filled earlier`;
+      $('fill-feed-header-row').style.display = '';
+      ($('refill-btn') as HTMLButtonElement).disabled = false;
+      ($('reupload-btn') as HTMLButtonElement).disabled = false;
+      renderFillComplete(known.filled, known.totalFields);
+      renderStepsStrip();
+    }
+    return;
+  }
+
+  pendingStep = step;
+  clearFillError();
+  setFillEmptyState(false);
+  renderNewPageBanner();
+  renderStepsStrip();
+
+  // The banner lives in the Fill progress panel, so it is invisible while the
+  // Workspace tab is up — which is the tab the sidebar opens on. Switch to it,
+  // unless the user is mid-sentence in the workspace: having the panel yanked
+  // out from under a half-written answer is worse than a missed prompt, and the
+  // tab keeps a marker so it is still findable.
+  const typingInWorkspace = document.activeElement
+    && $('panel-workspace').contains(document.activeElement)
+    && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName);
+  if (typingInWorkspace) $('tab-btn-fields').classList.add('has-attention');
+  else switchTab('fields');
+}
+
+function renderNewPageBanner(): void {
+  const box = $('fill-newpage');
+  if (!pendingStep) { box.style.display = 'none'; return; }
+
+  $('newpage-title').textContent = pendingStep.label;
+  const bits = [stepPosition(pendingStep), `${pendingStep.fieldCount} field${pendingStep.fieldCount === 1 ? '' : 's'}`]
+    .filter(Boolean);
+  if (pendingStep.needsResumeUpload) bits.push('resume upload');
+  $('newpage-sub').textContent = bits.join(' · ');
+  ($('fill-page-btn') as HTMLButtonElement).disabled = false;
+  box.style.display = '';
+
+  // The previous step's field list is no longer what the user is looking at.
+  $('fill-feed').innerHTML = '';
+  $('fill-progress-bar').classList.add('hidden');
+  $('fill-feed-header-row').style.display = 'none';
+}
+
+function renderStepsStrip(): void {
+  const strip = $('fill-steps-strip');
+  // The step whose results the feed below is already showing doesn't need a
+  // second, summarised row. While a new-page banner is up the feed is empty, so
+  // every finished step belongs in the strip.
+  const showingInFeed = pendingStep ? null : currentStep?.key;
+  const done = Array.from(stepHistory.values()).filter(s => s.done && s.key !== showingInFeed);
+  if (done.length === 0) { strip.style.display = 'none'; return; }
+
+  strip.innerHTML = '';
+  const label = document.createElement('div');
+  label.className = 'fill-group-label';
+  label.textContent = done.length === 1 ? 'Earlier page' : 'Earlier pages';
+  strip.appendChild(label);
+
+  for (const s of done) {
+    const row = document.createElement('div');
+    row.className = 'step-history-row';
+    const name = document.createElement('span');
+    name.className = 'step-history-name';
+    name.textContent = s.label;
+    const count = document.createElement('span');
+    count.className = 'step-history-count';
+    count.textContent = `${s.filled}/${s.totalFields}`;
+    row.appendChild(name);
+    row.appendChild(count);
+    strip.appendChild(row);
+  }
+  strip.style.display = '';
+}
 
 function esc(s: string): string {
   return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
@@ -723,7 +940,9 @@ function appendFeedEntry(opts: { label: string; icon: string; cls: string; value
   return el;
 }
 
-function handleFillStart(): void {
+function handleFillStart(data?: any): void {
+  clearTriggerAck();
+  clearFillError();
   switchTab('fields');
   fillHasStarted = true;
   fillComplete = false;
@@ -732,7 +951,18 @@ function handleFillStart(): void {
   allFillEntries.length = 0;
   $('fill-feed').innerHTML = '';
   $('fill-progress-bar').classList.add('hidden');
-  $('fill-feed-header').textContent = 'Filling form…';
+
+  // A fill answers whichever step raised it, so the banner offering to fill that
+  // step has done its job.
+  const step = stepInfoFrom(data);
+  if (step) currentStep = step;
+  pendingStep = null;
+  renderNewPageBanner();
+  renderStepsStrip();
+
+  $('fill-feed-header').textContent = currentStep
+    ? `Filling ${currentStep.label}…`
+    : 'Filling form…';
   ($('refill-btn') as HTMLButtonElement).disabled = true;
   ($('reupload-btn') as HTMLButtonElement).disabled = true;
 }
@@ -829,13 +1059,30 @@ function handleFieldUpdate(data: { id?: number; status?: 'unconfirmed'; value?: 
 }
 
 function handleFillComplete(data: any): void {
-  $('fill-feed-header').textContent = 'Fill complete';
+  clearTriggerAck();
+  const step = stepInfoFrom(data) ?? currentStep;
+  $('fill-feed-header').textContent = step ? `${step.label} — filled` : 'Fill complete';
   ($('refill-btn') as HTMLButtonElement).disabled = false;
   ($('reupload-btn') as HTMLButtonElement).disabled = false;
   const filledCount = data.filledCount ?? 0;
   const totalCount  = data.totalCount  ?? allFillEntries.length;
   lastFillCounts = { filled: filledCount, total: totalCount };
   fillComplete = true;
+
+  // runFill reports its own failures here rather than dying quietly — see the
+  // catch block in content.ts.
+  if (data.error) showFillError(data.error);
+  else if (totalCount === 0) showFillError('Nothing on this page matched anything in your resume.');
+
+  if (step) {
+    currentStep = step;
+    stepHistory.set(step.key, {
+      ...step, filled: filledCount, totalFields: totalCount, done: true,
+      entries: allFillEntries.slice(),
+    });
+    renderStepsStrip();
+  }
+
   renderFillComplete(filledCount, totalCount);
 }
 
@@ -851,6 +1098,11 @@ function setFillEmptyState(empty: boolean): void {
   progressEl.style.display = empty ? 'none' : '';
   feedEl.style.display     = empty ? 'none' : '';
   headerRowEl.style.display = empty ? 'none' : '';
+  if (empty) {
+    $('fill-newpage').style.display = 'none';
+    $('fill-steps-strip').style.display = 'none';
+    $('fill-error').style.display = 'none';
+  }
 }
 
 const SUN_ICON = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
@@ -883,6 +1135,7 @@ async function init(): Promise<void> {
   });
   if (stored?.personal) {
     hasResume  = true;
+    resumeData = stored;
     resumeText = formatResume(stored);
   }
 
@@ -895,7 +1148,18 @@ async function init(): Promise<void> {
 
   // Fill this application button in empty state — first fill, attaches the resume PDF
   $('fill-empty-trigger-btn').addEventListener('click', () => {
+    armTriggerAck();
     sendUp('triggerFill', { attachPdf: true });
+  });
+
+  // "Fill this page" on the new-page banner. The resume PDF is re-attached only
+  // when this particular step is asking for one — Workday wants it on My
+  // Experience, not on step 1 — so a step that doesn't can't have its fields
+  // disturbed by the site's own resume-parsing autofill firing again.
+  $('fill-page-btn').addEventListener('click', () => {
+    ($('fill-page-btn') as HTMLButtonElement).disabled = true;
+    armTriggerAck();
+    sendUp('triggerFill', { attachPdf: !!pendingStep?.needsResumeUpload });
   });
 
   // Refill button — re-runs the field fill after one has already completed.
@@ -903,6 +1167,8 @@ async function init(): Promise<void> {
   // re-attaching on every refill could re-trigger the page's own resume-upload
   // autofill and wipe fields that were just fixed.
   $('refill-btn').addEventListener('click', () => {
+    ($('refill-btn') as HTMLButtonElement).disabled = true;
+    armTriggerAck();
     sendUp('triggerFill', { attachPdf: false });
   });
 
@@ -972,9 +1238,10 @@ window.addEventListener('message', (e: MessageEvent) => {
     return;
   }
 
-  if (action === 'fillStart')    { handleFillStart();        return; }
+  if (action === 'fillStart')    { handleFillStart(data);     return; }
   if (action === 'fillProgress') { handleFillProgress(data);  return; }
   if (action === 'fillComplete') { handleFillComplete(data);  return; }
+  if (action === 'stepChange')   { handleStepChange(data);    return; }
 
   if (action === 'response') {
     // Match analysis results come through the response handler in apiRequest.
@@ -990,19 +1257,22 @@ window.addEventListener('message', (e: MessageEvent) => {
     return;
   }
 
-  if (action === 'showCoverLetterFallback') {
-    // Auto-fill hit an upload-only cover letter field it couldn't safely attach
-    // a .txt to (accept filter rejected it) — same Result/versions panel a user
-    // gets from "Write cover letter", so the generated text is there to copy.
-    const d = data as { text: string; jobDescription?: string; companyName?: string };
+  if (action === 'showCoverLetter') {
+    // Auto-fill wrote a cover letter (typed in, attached as a file, or couldn't
+    // place it). Mirror it into the same Result/versions panel as "Write cover
+    // letter", with Download PDF and Revise. Only jump to the Workspace tab when
+    // the user has to act (not attached); otherwise leave the fill progress view.
+    const d = data as { text: string; jobDescription?: string; companyName?: string; placement?: string; focus?: boolean };
     if (d?.text) {
       showResult(d.text, {
         question:       'Cover letter for this application',
         jobDescription: d.jobDescription || '',
         companyName:    d.companyName || '',
         resumeContent:  resumeText,
-      });
-      switchTab('workspace');
+        kind:           'coverLetter',
+        placement:      d.placement,
+      }, { copy: false });
+      if (d.focus) switchTab('workspace');
     }
     return;
   }

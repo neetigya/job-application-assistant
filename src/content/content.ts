@@ -4,10 +4,15 @@ import { JobData, FieldLogEntry, FormLogEntry } from '../types/resume';
 import { logger } from '../utils/logger';
 import { isDev, getDevConfig } from '../config/devMode';
 import { initSelectionToolbar } from './selectionToolbar';
-import { initSidebarHost, postToSidebar } from './sidebarHost';
+import { initSidebarHost, postToSidebar, setLocalFillHandlers } from './sidebarHost';
 import { initFieldFixOverlay, registerAiField, updateFieldStatus, verifyFieldWrite, triggerRegenerate } from './fieldFixOverlay';
-import { isWorkdayPage, activateNestedWorkdaySelect, fillWorkdayApplication, rewriteWorkdayField, isWorkdayPromptInput, isWorkdayOwnedField } from './workday';
+import { isWorkdayPage, activateNestedWorkdaySelect, fillWorkdayApplication, rewriteWorkdayField, isWorkdayPromptInput, isWorkdayOwnedField, workdayStepLabel, isInsideWorkdayButtonSelect } from './workday';
+import {
+  registerStepLabelProvider, startStepWatcher, describeCurrentStep,
+  pauseStepWatch, resumeStepWatch, StepDescriptor,
+} from './formSteps';
 import { captureAnswer } from './collectedInput';
+import { buildLetterHeader, buildFullLetterText, buildLetterPdf, coverLetterFilename, fileTypeAccepted } from '../utils/coverLetterFile';
 
 interface FillResult {
   fields: FieldLogEntry[];
@@ -460,18 +465,40 @@ function extractGreenhouseJob(): JobData | null {
 }
 
 // Generic fallback — works on most job boards
+function metaContent(name: string): string {
+  const el = document.querySelector<HTMLMetaElement>(
+    `meta[property="${name}"], meta[name="${name}"]`
+  );
+  return el?.content?.trim() || '';
+}
+
+// The first run of text inside an element, ignoring anything nested after it.
+// An h1 often wraps the role title AND a pile of sibling chips (MongoDB packs all
+// 17 office locations into its h1), and textContent glues them into one string —
+// "Senior Software EngineerAtlanta; Austin; Baltimore; ...". That whole blob was
+// being sent to Claude as the job title.
+function firstTextLeaf(el: Element | null): string {
+  if (!el) return '';
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  const node = walker.nextNode();
+  return node?.textContent?.trim() || '';
+}
+
 function extractGenericJob(): JobData | null {
   try {
-    // 1. JSON-LD structured data — most reliable when present
-    const jsonLd = document.querySelector('script[type="application/ld+json"]');
-    if (jsonLd) {
+    // 1. JSON-LD structured data — most reliable when present. Scan EVERY block:
+    //    sites routinely emit Organization/BreadcrumbList first and the JobPosting
+    //    later, and only checking the first script missed it entirely.
+    const ldBlocks = Array.from(document.querySelectorAll('script[type="application/ld+json"]'));
+    for (const block of ldBlocks) {
       try {
-        const data = JSON.parse(jsonLd.textContent || '');
-        const job = Array.isArray(data) ? data.find((d: any) => d['@type'] === 'JobPosting') : data;
-        if (job?.['@type'] === 'JobPosting') {
+        const data = JSON.parse(block.textContent || '');
+        const candidates = Array.isArray(data) ? data : [data, ...(data['@graph'] || [])];
+        const job = candidates.find((d: any) => d?.['@type'] === 'JobPosting');
+        if (job) {
           return {
             title: job.title || '',
-            company: job.hiringOrganization?.name || '',
+            company: job.hiringOrganization?.name || metaContent('og:site_name') || '',
             description: job.description?.replace(/<[^>]+>/g, ' ').trim() || '',
             url: window.location.href
           };
@@ -479,8 +506,13 @@ function extractGenericJob(): JobData | null {
       } catch {}
     }
 
-    // 2. Title — class-name hints first, plain h1 as fallback
+    // 2. Title — og:title is the cleanest source when a site publishes it, since
+    //    it carries the role on its own. Fall back to the h1's own first text run
+    //    before resorting to the whole h1 subtree.
     const title = first(
+      metaContent('og:title'),
+      firstTextLeaf(document.querySelector('h1[class*="job"], h1[class*="title"], h1[class*="position"]')),
+      firstTextLeaf(document.querySelector('h1')),
       getText('h1[class*="job"]'),
       getText('h1[class*="title"]'),
       getText('h1[class*="position"]'),
@@ -503,10 +535,28 @@ function extractGenericJob(): JobData | null {
     );
 
     if (!title && !description) return null;
-    return { title, company: '', description, url: window.location.href };
+    // Company was hardcoded to '' here, so every non-ATS careers site produced a
+    // nameless job and the AI answer prompts were built without the employer's
+    // name at all ("Detected job: ... at " in the console). og:site_name is what
+    // these sites actually publish; the hostname is a decent last resort.
+    const company = first(
+      metaContent('og:site_name'),
+      metaContent('application-name'),
+      hostnameCompany(),
+    );
+    return { title, company, description, url: window.location.href };
   } catch (e) {
     return null;
   }
+}
+
+// "www.mongodb.com" → "Mongodb". Crude, but a plausible employer name beats an
+// empty string when a site publishes no metadata at all.
+function hostnameCompany(): string {
+  const host = window.location.hostname.replace(/^www\./, '');
+  const base = host.split('.')[0];
+  if (!base || base.length < 2) return '';
+  return base.charAt(0).toUpperCase() + base.slice(1);
 }
 
 // Finds the most specific DOM element that is the primary content container,
@@ -593,9 +643,19 @@ function isCustomSelectInput(input: HTMLInputElement): boolean {
     input.getAttribute('aria-haspopup') !== null ||
     input.hasAttribute('aria-expanded')
   ) return true;
-  // Structural signal: nearest ancestor contains a dropdown indicator
+  // Structural signal: nearest ancestor contains a dropdown indicator.
+  //
+  // The walk MUST stop at the first ancestor that wraps more than this one field.
+  // querySelector searches an ancestor's whole subtree, so once the walk reaches a
+  // shared row/section wrapper it starts finding indicators that belong to sibling
+  // widgets. On MongoDB's embedded Greenhouse form that misfired on every plain
+  // text field on the page — first_name, last_name, email, phone, LinkedIn — each
+  // matched a `select__indicators` div three levels up that belongs to the Country
+  // dropdown next to them, so all of them were skipped as "custom selects" and the
+  // form filled almost nothing. A genuine custom select wraps exactly one input.
   let ancestor: Element | null = input.parentElement;
   for (let depth = 0; depth < 8 && ancestor && ancestor !== document.body; depth++) {
+    if (countOwnFields(ancestor) > 1) break;
     if (ancestor.hasAttribute('aria-expanded')) return true;
     if (ancestor.getAttribute('role') === 'combobox') return true;
     if (ancestor.querySelector('[class*="indicator"]:not([aria-hidden="true"])')) return true;
@@ -604,14 +664,25 @@ function isCustomSelectInput(input: HTMLInputElement): boolean {
   return false;
 }
 
+// Form controls inside `el` that a user could actually type into or choose from.
+// Hidden inputs don't count: React Select renders one next to its visible input to
+// carry the submitted value, and counting it would make every select look shared.
+function countOwnFields(el: Element): number {
+  return el.querySelectorAll('input:not([type=hidden]), textarea, select').length;
+}
+
 // Walk up from a text input to find the best clickable container for the custom select.
 // Falls back to the nearest parent element if no decorated container is found.
 function findCustomSelectContainer(input: HTMLInputElement): Element | null {
   if (input.getAttribute('aria-hidden') === 'true') return null;
   if (!isCustomSelectInput(input)) return null;
 
+  // Same stop condition as isCustomSelectInput: never walk past the widget's own
+  // wrapper into a shared row, or we'd hand back a container holding several
+  // fields and click the wrong dropdown.
   let ancestor: Element | null = input.parentElement;
   for (let depth = 0; depth < 8 && ancestor && ancestor !== document.body; depth++) {
+    if (countOwnFields(ancestor) > 1) break;
     if (ancestor.hasAttribute('aria-expanded')) return ancestor;
     if (ancestor.getAttribute('role') === 'combobox') return ancestor;
     if (ancestor.querySelector('[class*="indicator"]:not([aria-hidden="true"])')) return ancestor;
@@ -788,12 +859,32 @@ function getKnownFieldValue(hint: string, resumeData: any): { keywords: string[]
     const isFuture = /future|will.*need|anticipat/i.test(hint);
     const isNow    = /now|current|presently/i.test(hint);
     let val: boolean;
-    if (isFuture && !isNow) {
+    if (isFuture && isNow) {
+      // "now OR in the future" — yes if either one applies.
+      val = !!(c?.workAuthorization?.requiresSponsorshipNow ?? p?.requiresSponsorship)
+         || !!(c?.workAuthorization?.requiresSponsorshipFuture ?? p?.requiresSponsorship);
+    } else if (isFuture) {
       val = c?.workAuthorization?.requiresSponsorshipFuture ?? p?.requiresSponsorship ?? false;
     } else {
       val = c?.workAuthorization?.requiresSponsorshipNow ?? p?.requiresSponsorship ?? false;
     }
     return { keywords: [val ? 'yes' : 'no'], label: 'Visa Sponsorship' };
+  }
+
+  // ── Military Spouse ──────────────────────────────────────────────────────────
+  // Not a veteran-status question (that one asks about the applicant's own
+  // service), so it gets its own rule ahead of the veteran regex.
+  if (/military.{0,10}spouse|spouse.{0,30}(?:military|armed forces|service member)/i.test(hint)) {
+    return { keywords: ['no'], label: 'Military Spouse' };
+  }
+
+  // ── AI / automated review consent ────────────────────────────────────────────
+  // "Visa may use automated tools such as AI to support review of your
+  // application" with Opt-In / Opt-Out. Always opt in — same shape as SMS
+  // consent, so it shares consentKeywords.
+  if (/\bai\b|artificial intelligence|automated (?:tool|decision|processing|system)/i.test(hint) &&
+      /opt.?(?:in|out)|consent|agree|\ballow\b|permit|review.{0,40}application|application.{0,40}review/i.test(hint)) {
+    return { keywords: consentKeywords(true), label: 'AI Review Consent' };
   }
 
   // ── Veteran Status ────────────────────────────────────────────────────────────
@@ -1229,6 +1320,95 @@ function getStoredResumeData(): Promise<any> {
 // write. The motivating case for overwriting is Workday's "Autofill with Resume",
 // which pre-fills mangled dates and formatting that a fill must be able to
 // replace.
+// Every text/textarea control a fill pass is willing to write to. Also used to
+// judge whether a frame is worth filling at all (see isFillableFrame).
+const FILLABLE_SELECTOR =
+  'input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=checkbox]):not([type=radio]):not([type=file]):not([type=search]), textarea';
+
+// ── Which frame runs the fill ─────────────────────────────────────────────────
+// The manifest sets all_frames:true, so this script is live in every frame of the
+// tab — but until now the fill only ever ran in the top frame. That silently broke
+// every careers site that embeds its ATS in an iframe. MongoDB is the reference
+// case: mongodb.com/careers/jobs/<id> holds ONE stray input in the top document
+// and puts all 34 real fields inside #grnhse_iframe → job-boards.greenhouse.io.
+// The fill reported "Filled 0/1 fields" and never touched the actual form.
+//
+// So the trigger now reaches every frame and each frame decides for itself
+// whether it is holding the application.
+const NOISE_FRAME_URL = /recaptcha|hcaptcha|gstatic|doubleclick|googletagmanager|google-analytics|optimizely|googleapis\.com\/static|cookielaw|onetrust|facebook\.com|\/pixel/i;
+
+// Three is deliberately low: a single-question step (Workday renders one field at
+// a time on some steps) should still fill. It is only there to rule out frames
+// whose one input is a search box or a captcha token holder.
+const MIN_FRAME_FIELDS = 3;
+
+function countFillableFields(): number {
+  return document.querySelectorAll(FILLABLE_SELECTOR).length;
+}
+
+// True when the top document embeds something big enough to plausibly BE the
+// application form. Used to stop the top frame from filling (and from posting a
+// useless "0 of 1 fields" notification over the real form) when the form clearly
+// lives one level down. Deliberately synchronous and structural — the top frame
+// cannot read a cross-origin child's field count.
+function hasFormBearingChildFrame(): boolean {
+  return Array.from(document.querySelectorAll('iframe')).some(f => {
+    if (NOISE_FRAME_URL.test(f.src || '')) return false;
+    return f.clientWidth > 200 && f.clientHeight > 200;
+  });
+}
+
+function isFillableFrame(): boolean {
+  if (NOISE_FRAME_URL.test(window.location.href)) return false;
+  const n = countFillableFields();
+  if (n >= MIN_FRAME_FIELDS) return true;
+  // Below the threshold only the top frame may still fill, and only when no child
+  // frame is a better candidate — otherwise both frames would fill and the sidebar
+  // would get two competing "complete" events.
+  return window === window.top && n > 0 && !hasFormBearingChildFrame();
+}
+
+// ── Multi-page applications ───────────────────────────────────────────────────
+// A fill used to be a one-shot action: it filled whatever was on screen and then
+// the extension stopped paying attention. On a wizard — Workday's six steps,
+// Greenhouse's multi-page applications, iCIMS — advancing a step left the
+// sidebar showing the previous page's results with no way to say "this is a new
+// page, fill it". formSteps.ts watches for that; everything below is the wiring
+// that turns a detected step change into a prompt the user can act on.
+
+// Steps this frame has already run a fill on, so going back to a finished step
+// doesn't nag, and so the sidebar can show a per-step history.
+const filledStepKeys = new Set<string>();
+let currentStep: StepDescriptor | null = null;
+
+function stepPayload(step: StepDescriptor) {
+  return {
+    stepKey:           step.key,
+    stepLabel:         step.label,
+    stepIndex:         step.index,
+    stepTotal:         step.total,
+    fieldCount:        step.fieldCount,
+    needsResumeUpload: step.needsResumeUpload,
+    alreadyFilled:     filledStepKeys.has(step.key),
+  };
+}
+
+function initStepWatcher(): void {
+  // Workday names its steps precisely; everywhere else formSteps falls back to
+  // generic wizard heuristics.
+  registerStepLabelProvider(workdayStepLabel);
+
+  startStepWatcher((next) => {
+    // Only the frame holding the application speaks. Without this, a marketing
+    // iframe re-rendering would announce a "new page" over the real form.
+    if (!isFillableFrame()) return;
+    currentStep = next;
+    emitFillProgress({ type: 'step', ...stepPayload(next) });
+  });
+
+  currentStep = describeCurrentStep();
+}
+
 function fillApplicationForm(resumeData: any, overwriteExisting = false): FillResult {
   const emptyResult: FillResult = { fields: [], jobTitle: '', company: '', boardType: detectBoardType(window.location.href) };
   const p = resumeData?.personal;
@@ -1239,9 +1419,7 @@ function fillApplicationForm(resumeData: any, overwriteExisting = false): FillRe
 
   const mappings = buildFieldMappings(resumeData);
 
-  const inputs = document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
-    'input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=checkbox]):not([type=radio]):not([type=file]):not([type=search]), textarea'
-  );
+  const inputs = document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(FILLABLE_SELECTOR);
 
   let filledCount = 0;
   const fieldLogs: FieldLogEntry[] = [];
@@ -1411,7 +1589,7 @@ async function fillRadioGroups(
     let isAiAnswer = false;
 
     if (isSmsConsent) {
-      candidateKeywords = [smsConsentPref];
+      candidateKeywords = consentKeywords(smsConsentPref === 'yes');
       matchedReason = 'SMS Consent Preference';
     } else {
       // Use the shared known-field registry so radio groups stay in sync with
@@ -1755,12 +1933,53 @@ function requestYesNoAnswer(params: {
   });
 }
 
+// Decides the answer for one Workday button-select question (see
+// fillWorkdayQuestionSelects). Same order of trust as the radio/button-group
+// passes: the stored SMS preference, then known resume/compliance fields, then
+// Claude — but Claude only for a genuine Yes/No dropdown, never to guess among
+// enum options like ethnicity or veteran category.
+async function resolveWorkdayQuestion(
+  question: string,
+  options: string[],
+  resumeData: any,
+  resumeContent: string,
+  jobDescription: string,
+  companyName: string,
+  smsConsentPref: 'yes' | 'no',
+): Promise<{ keywords: string[]; reason: string } | null> {
+  if (isSmsConsentField(question)) {
+    return { keywords: consentKeywords(smsConsentPref === 'yes'), reason: 'Saved SMS preference' };
+  }
+
+  const known = getKnownFieldValue(question.toLowerCase(), resumeData);
+  if (known) return { keywords: known.keywords, reason: `Known field: ${known.label}` };
+
+  const isYesNo = options.length === 2
+    && options.some(o => /^\s*yes\b/i.test(o))
+    && options.some(o => /^\s*no\b/i.test(o));
+  if (!isYesNo) return null;
+
+  emitFillProgress({ type: 'ai_thinking', label: question.slice(0, 60) });
+  const ai = await requestYesNoAnswer({ fieldLabel: question, resumeContent, jobDescription, companyName });
+  return ai?.answer ? { keywords: [ai.answer], reason: 'Generated by Claude (yes_no)' } : null;
+}
+
+// Option wording for a consent question, in match-priority order. Sites phrase
+// these as Yes/No, "I agree", or (Workday) "Opt-In" / "Opt-Out", so a bare
+// 'yes'/'no' keyword misses half of them. 'i agree' rather than 'agree' so a
+// "contains" match cannot land on "I do not agree".
+function consentKeywords(optIn: boolean): string[] {
+  return optIn
+    ? ['opt-in', 'opt in', 'yes', 'i agree', 'i consent', 'i accept']
+    : ['opt-out', 'opt out', 'no', 'i do not', 'i disagree', 'i decline'];
+}
+
 // ── SMS / text-message consent preference ──────────────────────────────────────
-// Not a resume field — a standalone learned preference. Defaults to "no" until the
+// Not a resume field — a standalone learned preference. Defaults to "yes" (opt in) until the
 // user answers one of these on a live form, at which point their choice is saved
 // and reused everywhere else. See fillRadioGroups / fillButtonGroups.
 const SMS_CONSENT_PATTERN =
-  /text.?message|\bsms\b.{0,30}(consent|updat|opt)|communication.?consent|consent.*receiv.*text|receiv.*text.*message/i;
+  /text.?message|\bsms\b.{0,30}(consent|updat|opt)|communication.?consent|consent.*receiv.*text|receiv.*text.*message|agree.{0,60}\bsms\b|\bvia\s+sms\b/i;
 
 function isSmsConsentField(hint: string): boolean {
   return SMS_CONSENT_PATTERN.test(hint);
@@ -1769,7 +1988,7 @@ function isSmsConsentField(hint: string): boolean {
 function getSmsConsentPref(): Promise<'yes' | 'no'> {
   return new Promise((resolve) => {
     chrome.storage.local.get(['jae_sms_consent_pref'], (res) => {
-      resolve(res.jae_sms_consent_pref === 'yes' ? 'yes' : 'no');
+      resolve(res.jae_sms_consent_pref === 'no' ? 'no' : 'yes');
     });
   });
 }
@@ -1840,6 +2059,10 @@ async function fillOpenEndedWithAI(
   for (const el of Array.from(candidates)) {
     if (el.value.trim() || (el as HTMLInputElement).readOnly || el.disabled) continue;
     if (/recaptcha|g-recaptcha|captcha/.test(el.name + el.id)) continue;
+    // Workday button-selects are answered through the button by the Workday
+    // pass; their inner typing input would otherwise be retried here as a
+    // generic custom select and could clobber that answer.
+    if (isInsideWorkdayButtonSelect(el)) continue;
 
     const isInputEl = el instanceof HTMLInputElement;
     // Detect if this input lives inside a custom select/dropdown component
@@ -2005,21 +2228,31 @@ function requestCoverLetterGeneration(
 }
 
 // Returns true if el is inside a "Cover Letter" section (not a Resume/CV section).
+// Walks up until the first ancestor that holds a Cover Letter or Resume heading;
+// that closest section decides. (The previous version bailed on ANY ancestor
+// holding a Resume heading, so on a normal form where both sections share one
+// <form>, the walk reached the form, saw "Resume/CV", and rejected every
+// cover letter field.) When one ancestor holds both, the heading nearest
+// before el in document order wins.
 function isInCoverLetterSection(el: Element): boolean {
+  const isCL  = (t: string) => /cover\s*letter/i.test(t);
+  const isRes = (t: string) => /\bresume\b|\bcv\b|curriculum\s+vitae/i.test(t) && !/cover/i.test(t);
   let ancestor: Element | null = el.parentElement;
-  let seenCoverLetter = false;
   for (let depth = 0; depth < 15 && ancestor && ancestor !== document.body; depth++) {
-    const headings = ancestor.querySelectorAll('h1,h2,h3,h4,h5,h6,label,legend,strong');
-    for (const h of Array.from(headings)) {
-      const t = (h.textContent || '').toLowerCase();
-      if (/cover\s*letter/i.test(t)) seenCoverLetter = true;
-      // If a heading explicitly says "resume" or "cv" (but not inside a "cover letter" phrase),
-      // this is the resume upload section — bail.
-      if (/\bresume\b|\bcv\b|curriculum\s+vitae/i.test(t) && !/cover/i.test(t)) return false;
+    const headings = Array.from(ancestor.querySelectorAll('h1,h2,h3,h4,h5,h6,label,legend,strong'));
+    const hasCL  = headings.some(h => isCL(h.textContent || ''));
+    const hasRes = headings.some(h => isRes(h.textContent || ''));
+    if (hasCL && !hasRes) return true;
+    if (hasRes && !hasCL) return false;
+    if (hasCL && hasRes) {
+      const before = headings.filter(h =>
+        h.contains(el) || !!(h.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));
+      const nearest = before[before.length - 1];
+      return !!nearest && isCL(nearest.textContent || '');
     }
     ancestor = ancestor.parentElement;
   }
-  return seenCoverLetter;
+  return false;
 }
 
 // Find the "Enter manually" button that belongs to the Cover Letter section.
@@ -2072,33 +2305,14 @@ async function waitForCondition<T>(
   return check() ?? null;
 }
 
-// Whether a .txt file would be accepted by this file input, per its `accept`
-// attribute or (if that's absent/unhelpful) nearby "Accepted file types" text.
-// Absence of any signal either way is treated as "not clearly rejected" — only a
-// signal that positively excludes .txt blocks the attach.
-function txtFileAccepted(input: HTMLInputElement): boolean {
-  const accept = (input.accept || '').trim().toLowerCase();
-  if (accept) {
-    const tokens = accept.split(',').map(s => s.trim());
-    return tokens.some(t => t === '.txt' || t === 'text/plain' || t === 'text/*' || t === '*/*' || t === '*');
-  }
-  let ancestor: Element | null = input.parentElement;
-  for (let depth = 0; depth < 8 && ancestor && ancestor !== document.body; depth++) {
-    const m = (ancestor.textContent || '').match(/accepted file types?:?\s*([^\n]{0,120})/i);
-    if (m) return /\btxt\b/i.test(m[0]);
-    ancestor = ancestor.parentElement;
-  }
-  return true;
-}
-
-// Package the cover letter as plain .txt and attach it the same way
-// injectResumePDF attaches the stored resume: a File wrapped through
-// DataTransfer, assigned to input.files, with change/input events fired so the
-// page's own React/Vue state picks it up.
-function attachCoverLetterTxt(input: HTMLInputElement, text: string, company: string): boolean {
+// Attach a generated file the same way injectResumePDF attaches the stored
+// resume: a File wrapped through DataTransfer, assigned to input.files, with
+// change/input events fired so the page's own React/Vue state picks it up.
+// The File only ever exists in memory: nothing is written to disk, so there is
+// no temp file to clean up afterwards.
+function attachGeneratedFile(input: HTMLInputElement, data: BlobPart, filename: string, mime: string): boolean {
   try {
-    const filename = `Cover Letter${company ? ' - ' + company : ''}.txt`;
-    const file = new File([new Blob([text], { type: 'text/plain' })], filename, { type: 'text/plain' });
+    const file = new File([new Blob([data], { type: mime })], filename, { type: mime });
     const dt = new DataTransfer();
     dt.items.add(file);
     input.files = dt.files;
@@ -2110,25 +2324,42 @@ function attachCoverLetterTxt(input: HTMLInputElement, text: string, company: st
   }
 }
 
+// Every cover letter the auto-fill writes is mirrored into the sidebar
+// Workspace (with Download), whether it was typed into a box, attached as a
+// file, or could not be placed at all.
+function showCoverLetterInSidebar(
+  body: string, jobDescription: string, result: FillResult, placement: string, focus: boolean
+): void {
+  postToSidebar('showCoverLetter', {
+    text: body,
+    jobDescription,
+    companyName: result.company,
+    jobTitle: result.jobTitle,
+    placement,
+    focus,
+  });
+}
+
 // Fills the cover letter following a strict priority ladder, taking the first
 // shape that applies — detected by DOM shape / button text, never by hostname,
 // so an unseen ATS with the same shape is still covered:
 //   1. a visible textarea already on the page (Workable)
 //   2. a manual-entry trigger that reveals one (Greenhouse "Enter manually")
-//   3. upload-only — generate + attach a .txt file (Ashby), or if .txt is
-//      clearly not accepted, leave it unfilled and surface it as needing
-//      attention with the text left copyable from the Workspace tab.
+//   3. upload-only — generate + attach a full-letter PDF, or .txt if the input
+//      rejects PDF (Ashby). If neither is accepted, leave it unfilled and
+//      surface it as needing attention.
+// In every case the letter is shown in the sidebar Workspace with Download.
 async function fillCoverLetterField(
   result: FillResult,
+  resumeData: any,
   resumeContent: string,
   jobDescription: string
 ): Promise<void> {
   // Priority 1: already-visible textarea. In the common case fillOpenEndedWithAI
   // (which runs earlier in runFill) has already filled this via its generic
-  // open-question pass, so this most often finds nothing — that's the "no change
-  // to current behavior" case. This is a safety net for phrasing it doesn't
-  // recognize, using the dedicated cover-letter generator instead of the generic
-  // Q&A one.
+  // open-question pass, so this most often finds nothing. This is a safety net
+  // for phrasing it doesn't recognize, using the dedicated cover-letter
+  // generator instead of the generic Q&A one.
   let ta = findVisibleEmptyCoverLetterTextarea();
 
   if (!ta) {
@@ -2163,7 +2394,8 @@ async function fillCoverLetterField(
     }
 
     applyValueToField(ta, coverLetter);
-    emitFillProgress({ type: 'field', filled: true, label: 'Cover Letter', value: 'Generated', ai: true });
+    emitFillProgress({ type: 'field', filled: true, label: 'Cover Letter', value: 'Typed in (see Workspace)', ai: true });
+    showCoverLetterInSidebar(coverLetter, jobDescription, result, 'Typed into the page', false);
 
     result.fields.push({
       fieldName: 'cover_letter',
@@ -2193,8 +2425,28 @@ async function fillCoverLetterField(
     return;
   }
 
-  if (!txtFileAccepted(fileInput)) {
-    emitFillProgress({ type: 'field', filled: false, label: 'Cover Letter', value: 'Needs manual upload — .txt not accepted' });
+  // A file reads as a standalone document, so it gets the full-letter wrapper
+  // (header, salutation, sign-off) around the generated body.
+  const header   = buildLetterHeader(resumeData);
+  const fullText = buildFullLetterText(coverLetter, header, result.company);
+
+  let format: 'pdf' | 'txt' | null = null;
+  let attached = false;
+  if (fileTypeAccepted(fileInput, 'pdf', 'application/pdf')) {
+    format = 'pdf';
+    attached = attachGeneratedFile(
+      fileInput, buildLetterPdf(fullText, { boldFirstLine: !!header.name }) as BlobPart,
+      coverLetterFilename(header, result.company, 'pdf'), 'application/pdf',
+    );
+  } else if (fileTypeAccepted(fileInput, 'txt', 'text/plain')) {
+    format = 'txt';
+    attached = attachGeneratedFile(
+      fileInput, fullText, coverLetterFilename(header, result.company, 'txt'), 'text/plain',
+    );
+  }
+
+  if (!format) {
+    emitFillProgress({ type: 'field', filled: false, label: 'Cover Letter', value: 'Needs manual upload (PDF/.txt not accepted)' });
     result.fields.push({
       fieldName: 'cover_letter',
       fieldType: 'file',
@@ -2202,23 +2454,21 @@ async function fillCoverLetterField(
       fieldHint: '',
       filled: false,
       value: null,
-      reason: 'This site only accepts specific file formats for the cover letter upload, and plain text isn’t one of them. The generated letter is available to copy from the Workspace tab.',
+      reason: 'This site’s cover letter upload accepts neither PDF nor plain text. The generated letter is in the Workspace tab to download or copy.',
     });
-    // Same reason the generated text is still surfaced: the user needs a way to
-    // get it, since we deliberately did not attach a file the site will reject.
-    postToSidebar('showCoverLetterFallback', {
-      text: coverLetter,
-      jobDescription,
-      companyName: result.company,
-    });
+    showCoverLetterInSidebar(coverLetter, jobDescription, result, 'Not attached: site rejects PDF and .txt', true);
     return;
   }
 
-  const attached = attachCoverLetterTxt(fileInput, coverLetter, result.company);
   emitFillProgress({
     type: 'field', filled: attached, label: 'Cover Letter',
-    value: attached ? 'Generated & attached (.txt)' : 'Attach failed',
+    value: attached ? `Attached as .${format} (see Workspace)` : 'Attach failed',
   });
+  showCoverLetterInSidebar(
+    coverLetter, jobDescription, result,
+    attached ? `Attached to the page as .${format}` : 'Attach failed: download it and upload it yourself',
+    !attached,
+  );
   result.fields.push({
     fieldName: 'cover_letter',
     fieldType: 'file',
@@ -2226,7 +2476,7 @@ async function fillCoverLetterField(
     fieldHint: '',
     filled: attached,
     value: attached ? coverLetter.slice(0, 80) + '...' : null,
-    reason: attached ? 'AI-generated cover letter, attached as .txt' : 'Failed to attach generated cover letter',
+    reason: attached ? `AI-generated cover letter, attached as .${format}` : 'Failed to attach generated cover letter',
     generatedByAI: true,
     confidence: attached ? 80 : 0,
   });
@@ -2235,7 +2485,9 @@ async function fillCoverLetterField(
 // ── Resume PDF injection ──────────────────────────────────────────────────────
 async function injectResumePDF(): Promise<boolean> {
   const stored = await new Promise<{ name: string; base64: string } | null>(resolve => {
-    chrome.storage.local.get(['jae_resume_pdf'], res => resolve(res.jae_resume_pdf || null));
+    chrome.storage.local.get<{ jae_resume_pdf?: { name: string; base64: string } }>(
+      ['jae_resume_pdf'], res => resolve(res.jae_resume_pdf || null),
+    );
   });
   if (!stored?.base64) return false;
 
@@ -2297,6 +2549,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     sendResponse({ context: { type: pageType, jobData } });
 
   } else if (request.action === 'fillForm') {
+    // Sent to every frame (see popup.ts). Frames not holding the form must not
+    // hold the response channel open — returning true from all of them leaves the
+    // popup's callback waiting on a frame that will never answer.
+    if (!isFillableFrame()) return;
     logger.debug('Form filling triggered. Has description:', request.hasDescription || false);
     runFill(
       request.resumeData || request.resume,
@@ -2371,7 +2627,23 @@ async function runFill(
   done?: (result: any) => void,
   attachPdf: boolean = true
 ): Promise<void> {
-  emitFillProgress({ type: 'start' });
+  // The fill trigger is broadcast to every frame in the tab; frames that are not
+  // holding the application drop out here, before emitting any progress, so the
+  // sidebar only ever hears from the frame that actually fills.
+  if (!isFillableFrame()) {
+    logger.debug(`Skipping fill in this frame (${countFillableFields()} fields) — ${window.location.href.slice(0, 80)}`);
+    return;
+  }
+  logger.info(`Filling in frame: ${window === window.top ? 'top' : 'iframe'} — ${countFillableFields()} candidate field(s)`);
+
+  // The fill rewrites large parts of the form and frameworks re-render blocks in
+  // response. Left running, the watcher would read our own writes as the page
+  // having changed and prompt to fill the step we just filled.
+  pauseStepWatch();
+  const step = describeCurrentStep();
+  currentStep = step ?? currentStep;
+
+  emitFillProgress({ type: 'start', ...(step ? stepPayload(step) : {}) });
 
   try {
     // Attach the stored resume PDF FIRST, and let any site-side resume-triggered
@@ -2397,7 +2669,9 @@ async function runFill(
     // the address block — changing Country clears State.
     const workdayLogs: FieldLogEntry[] = [];
     if (isWorkdayPage()) {
-      for (const w of await fillWorkdayApplication(resumeData)) {
+      const resolveQuestion = (q: string, options: string[]) =>
+        resolveWorkdayQuestion(q, options, resumeData, resumeText, jobDescription, jobData?.company || '', smsConsentPref);
+      for (const w of await fillWorkdayApplication(resumeData, resolveQuestion)) {
         const entry: FieldLogEntry = {
           fieldName: w.fieldName, fieldType: w.fieldType, fieldLabel: w.fieldLabel,
           fieldHint: '', filled: w.filled, value: w.value, reason: w.reason,
@@ -2454,13 +2728,17 @@ async function runFill(
       if (l.filled) emitFillProgress({ type: 'field', filled: true, label: l.fieldLabel || 'Location', value: l.value || '' });
     }
 
-    await fillCoverLetterField(result, resumeText, jobDescription);
+    await fillCoverLetterField(result, resumeData, resumeText, jobDescription);
 
     registerManualCaptureCandidates();
 
     const filled = result.fields.filter(f => f.filled).length;
     const total  = result.fields.length;
-    emitFillProgress({ type: 'complete', filledCount: filled, totalCount: total });
+    if (step) filledStepKeys.add(step.key);
+    emitFillProgress({
+      type: 'complete', filledCount: filled, totalCount: total,
+      ...(step ? stepPayload(step) : {}),
+    });
 
     chrome.storage.local.get(['formLogs'], res => {
       const logs: FormLogEntry[] = (res.formLogs as FormLogEntry[]) || [];
@@ -2487,37 +2765,96 @@ async function runFill(
     done?.(result);
   } catch (err) {
     logger.error('runFill error:', err);
+    // The sidebar shows "Filling form…" from the 'start' event until a
+    // 'complete' arrives. Without this, a throw anywhere in the pipeline leaves
+    // it spinning forever with its buttons disabled, which reads to the user as
+    // the extension having silently died.
+    emitFillProgress({
+      type: 'complete', filledCount: 0, totalCount: 0,
+      error: err instanceof Error ? err.message : 'Fill failed',
+      ...(step ? stepPayload(step) : {}),
+    });
+  } finally {
+    // Re-baseline once the form has stopped reacting to the fill, so the next
+    // genuine step change is measured against the page as it now stands.
+    setTimeout(resumeStepWatch, 1200);
   }
 }
 
-// Triggered by sidebarHost when user clicks "Fill this application" or "Refill"
-// in the Fill Progress tab. attachPdf is false for Refill (see runFill above).
-window.addEventListener('jae_fill_triggered', (e: Event) => {
-  const attachPdf = (e as CustomEvent).detail?.attachPdf !== false;
+// ── Sidebar-triggered actions ────────────────────────────────────────────────
+// These three run in whichever frame is holding the form, which is not
+// necessarily the frame the sidebar lives in: a careers site that embeds its ATS
+// (MongoDB wraps the entire Greenhouse application in #grnhse_iframe) keeps the
+// sidebar in the top document and the form one level down.
+//
+// The top frame runs them DIRECTLY — sidebarHost.ts is part of this same content
+// script bundle, so a sidebar click can call straight into these. Only child
+// frames need the background relay. That matters beyond tidiness: the relay hop
+// goes through an MV3 service worker, and every failure along that path
+// (a worker that never woke, an invalidated extension context) surfaces as
+// chrome.runtime.lastError inside a callback that exists only to swallow it —
+// the button does nothing, silently, with no way to tell filling-and-finding-
+// nothing apart from never-ran.
+
+function startSidebarFill(opts: { attachPdf?: boolean; jobData?: any }): void {
   chrome.storage.local.get(['resume'], (stored) => {
     const resumeData = (stored as any).resume;
-    if (!resumeData?.personal) return;
-    runFill(resumeData, '', null, false, undefined, attachPdf);
+    if (!resumeData?.personal) {
+      emitFillProgress({ type: 'complete', filledCount: 0, totalCount: 0,
+        error: 'No resume saved — add one in settings first' });
+      return;
+    }
+    const jobData = opts.jobData || null;
+    void runFill(resumeData, '', jobData, !!jobData?.description, undefined, opts.attachPdf !== false);
   });
-});
+}
 
-// Triggered by sidebarHost when user clicks "Reupload" — re-attaches the stored
-// resume PDF only, without touching any other field.
-window.addEventListener('jae_reupload_triggered', () => {
+function runReupload(): void {
+  if (!isFillableFrame()) return;
   void injectResumePDF().then(pdfFilled => {
     emitFillProgress({ type: 'pdf', filled: pdfFilled });
   });
-});
+}
 
-// Triggered by sidebarHost when the user clicks a single field's Refill button on
-// its chip in the Fill Progress tab. Re-runs ONLY that field's own fill logic —
-// no PDF re-attach, no other field, no cover letter regeneration — and reports the
-// result back through the existing field_update progress event, which already
-// knows how to patch one chip's value/status without a full re-render trigger.
-window.addEventListener('jae_refill_triggered', (e: Event) => {
-  const id = (e as CustomEvent).detail?.id;
-  if (typeof id !== 'number') return;
+function runRefillField(id: unknown): void {
+  // refillRegistry is per-frame, so only the frame that filled the field knows
+  // the id; every other frame returns here.
+  if (typeof id !== 'number' || !refillRegistry.has(id)) return;
   void refillField(id);
+}
+
+// Called by sidebarHost in the top frame, bypassing the relay entirely.
+setLocalFillHandlers({ fill: startSidebarFill, reupload: runReupload, refillField: runRefillField });
+
+chrome.runtime.onMessage.addListener((request) => {
+  // excludeTop marks a broadcast the top frame has already handled in-process.
+  // chrome.tabs.sendMessage fans out to every frame including the originator, so
+  // without this the top frame would fill twice and the sidebar would receive
+  // two competing 'complete' events.
+  if (request.excludeTop && window === window.top) return;
+
+  // "Fill this page" / "Fill this application" / "Refill". attachPdf is false for
+  // Refill (see runFill). Frames not holding the form bail inside runFill.
+  if (request.action === 'jae_fill_broadcast') {
+    startSidebarFill({ attachPdf: request.attachPdf !== false, jobData: request.jobData });
+    return;
+  }
+
+  // "Reupload" — re-attaches the stored resume PDF only, without touching any
+  // other field. Only meaningful in the frame that owns the file input.
+  if (request.action === 'jae_reupload_broadcast') {
+    runReupload();
+    return;
+  }
+
+  // A single field's Refill button on its chip in the Fill Progress tab. Re-runs
+  // ONLY that field's own fill logic — no PDF re-attach, no other field, no cover
+  // letter regeneration — and reports back through the existing field_update
+  // progress event, which already knows how to patch one chip's value/status.
+  if (request.action === 'jae_refill_broadcast') {
+    runRefillField(request.id);
+    return;
+  }
 });
 
 async function refillField(id: number): Promise<void> {
@@ -2631,3 +2968,8 @@ initFieldFixOverlay(applyValueToField, requestAIAnswer, (id, value, status, sour
   void captureAnswer(meta.label, value, 'ai-edit');
 });
 initSidebarHost(extractJobData);
+
+// Watch for the application advancing to a new step. Runs in every frame — the
+// form is often not in the top one — but only the frame holding it announces
+// anything (see initStepWatcher).
+initStepWatcher();

@@ -710,7 +710,6 @@ document.getElementById('saveResumeBtn')?.addEventListener('click', () => {
   }
 
   const resumeData = { ...buildResumeObject(), lastUpdated: new Date().toISOString() };
-  console.log('Saving resume:', JSON.stringify(resumeData, null, 2));
 
   chrome.storage.local.set({ resume: resumeData }, () => {
     showStatus('resumeStatus', 'Resume saved successfully!', 'success');
@@ -1566,7 +1565,7 @@ interface BackupBundle {
 document.getElementById('exportAllBtn')?.addEventListener('click', async () => {
   const checked = (id: string) => (document.getElementById(id) as HTMLInputElement).checked;
 
-  const stored = await chrome.storage.local.get([
+  const stored = await chrome.storage.local.get<Record<string, any>>([
     'resume', PDF_STORE_KEY, QA_BANK_KEY, 'preferences', 'jae_theme', 'jae_sms_consent_pref', 'formLogs', 'apiKey',
   ]);
 
@@ -1579,7 +1578,7 @@ document.getElementById('exportAllBtn')?.addEventListener('click', async () => {
   if (checked('exp_prefs')) {
     bundle.preferences = stored.preferences ?? null;
     bundle.theme = stored.jae_theme ?? 'light';
-    bundle.smsConsentPref = stored.jae_sms_consent_pref ?? 'no';
+    bundle.smsConsentPref = stored.jae_sms_consent_pref ?? 'yes';
     sections++;
   }
   if (checked('exp_logs') && (stored.formLogs || []).length) { bundle.formLogs = stored.formLogs; sections++; }
@@ -1663,7 +1662,7 @@ document.getElementById('importConfirmBtn')?.addEventListener('click', async () 
     return !!el && !el.disabled && el.checked;
   };
 
-  const existing = await chrome.storage.local.get([
+  const existing = await chrome.storage.local.get<Record<string, any>>([
     'resume', PDF_STORE_KEY, 'preferences', 'jae_theme', 'jae_sms_consent_pref', 'formLogs', 'apiKey',
   ]);
 
@@ -1820,7 +1819,7 @@ function renderPDFStoreStatus(pdf: { name: string; storedAt: number } | null): v
 }
 
 function initPDFStorageSection(): void {
-  chrome.storage.local.get([PDF_STORE_KEY], res => {
+  chrome.storage.local.get<Record<string, { name: string; storedAt: number } | undefined>>([PDF_STORE_KEY], res => {
     const pdf = res[PDF_STORE_KEY];
     renderPDFStoreStatus(pdf ? { name: pdf.name, storedAt: pdf.storedAt } : null);
   });
@@ -1925,7 +1924,7 @@ window.addEventListener('load', () => {
 
   // SMS consent preference toggle
   chrome.storage.local.get(['jae_sms_consent_pref'], (res: any) => {
-    const pref = res.jae_sms_consent_pref === 'yes' ? 'yes' : 'no';
+    const pref = res.jae_sms_consent_pref === 'no' ? 'no' : 'yes';
     const btn = document.getElementById('smsConsentToggleBtn') as HTMLButtonElement | null;
     if (btn) btn.textContent = pref === 'yes' ? 'Yes' : 'No';
   });

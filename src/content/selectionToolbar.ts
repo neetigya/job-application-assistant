@@ -534,22 +534,6 @@ async function applyExplainCmd(length: string): Promise<void> {
 // BRANCH 2: contentEditable / read-only text
 //   Selection lives in window.getSelection() → getRangeAt(0).
 function checkSelection(): void {
-  // ── TEMPORARY DIAGNOSTIC PROBE — remove after diagnosis ──────────────────
-  const _s = window.getSelection();
-  const _n = _s && _s.rangeCount ? _s.getRangeAt(0).commonAncestorContainer : null;
-  const _el = _n && _n.nodeType === 1 ? _n as HTMLElement : (_n as ChildNode | null)?.parentElement as HTMLElement | undefined;
-  console.log('[JAE probe]',
-    'selText:', JSON.stringify(_s?.toString().slice(0, 20)),
-    'anchorTag:', _el?.tagName,
-    'contenteditable-attr:', _el?.getAttribute?.('contenteditable'),
-    'isContentEditable:', _el?.isContentEditable,
-    'activeEl:', document.activeElement?.tagName,
-    'activeEl-type:', document.activeElement?.getAttribute?.('type'),
-    'inIframe:', window.top !== window.self,
-    'closest-editable:', _el?.closest?.('input,textarea,[contenteditable]')?.tagName
-  );
-  // ─────────────────────────────────────────────────────────────────────────
-
   // ── BRANCH 1: TEXTAREA / INPUT ──────────────────────────────────────────
   const active = document.activeElement;
   if (
@@ -591,13 +575,6 @@ function checkSelection(): void {
   } else {
     savedSel = { editableEl: null, text: selText2 };
   }
-
-  console.log(
-    '[JAE toolbar] getEditableTarget:', editTarget,
-    ' tagName:', editTarget?.tagName,
-    ' isContentEditable:', editTarget?.isContentEditable,
-    ' hasFormat:', !!editTarget
-  );
 
   showToolbar(editTarget, selRect);
 }
@@ -667,7 +644,7 @@ export function initSelectionToolbar(writer: FieldWriter): void {
   chrome.storage.local.get([JD_HISTORY_KEY], r => {
     jdHistoryCache = (r[JD_HISTORY_KEY] as typeof jdHistoryCache) || [];
     try {
-      chrome.storage.session.get([JD_ACTIVE_KEY], r2 => {
+      chrome.storage.session.get<Record<string, string | null>>([JD_ACTIVE_KEY], r2 => {
         activeJdIdCache = r2[JD_ACTIVE_KEY] || null;
         refreshJobLabel();
       });
@@ -675,11 +652,11 @@ export function initSelectionToolbar(writer: FieldWriter): void {
   });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes[JD_HISTORY_KEY]) {
-      jdHistoryCache = changes[JD_HISTORY_KEY].newValue || [];
+      jdHistoryCache = (changes[JD_HISTORY_KEY].newValue as typeof jdHistoryCache) || [];
       refreshJobLabel();
     }
     if (area === 'session' && changes[JD_ACTIVE_KEY]) {
-      activeJdIdCache = changes[JD_ACTIVE_KEY].newValue || null;
+      activeJdIdCache = (changes[JD_ACTIVE_KEY].newValue as string | null) || null;
       refreshJobLabel();
     }
   });

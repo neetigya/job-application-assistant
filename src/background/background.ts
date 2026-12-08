@@ -441,12 +441,17 @@ Title: ${jobTitle || '(not provided)'}
 Company: ${companyName || '(not provided)'}
 Description: ${jobDescription || '(not provided)'}
 
+Purpose: this letter must get past ATS keyword screening and then hold a recruiter's attention for 20 seconds. The job description drives everything.
+
+Before writing, silently pick the 4-6 most important requirements from the job description (hard skills, tools, domain, seniority signals). Do not output this list.
+
 Requirements:
-- 3-4 paragraphs, 300-400 words
-- Opening: genuine enthusiasm for this specific role/company (no "I am writing to apply")
-- Middle: 2-3 accomplishments from the resume that directly match the job requirements
-- Closing: professional call to action
-- No date, no address block, no "Dear Hiring Manager" salutation, no signature — body paragraphs only
+- 150-220 words total, exactly 3 short paragraphs. Never exceed 220 words.
+- Paragraph 1 (1-2 sentences): name the exact job title and company as written in the job description, plus one specific reason this role fits the candidate's background (not generic praise of the company).
+- Paragraph 2 (3-4 sentences): map the picked requirements to concrete results from the candidate's background, each with a number, tool, or named outcome. Use the job description's exact wording for skills and tools (e.g. if it says "stakeholder management", write "stakeholder management", not "working with partners") so keyword matching hits. Only claim what the background supports.
+- Paragraph 3 (1-2 sentences): a short, confident close asking for a conversation.
+- Plain text only: no bullets, bold, headings, tables, emojis, or special symbols.
+- No date, no address block, no salutation, no signature. Body paragraphs only, separated by a blank line.
 
 Reply with only the cover letter body text.` + HUMAN_RULES;
 
@@ -570,7 +575,9 @@ Use this exact structure (omit optional url if absent, use empty string for miss
 // ── Personal Q&A Bank ─────────────────────────────────────────────────────────
 
 async function getQABank(): Promise<Array<{ id: string; question: string; answer: string }>> {
-  return new Promise(r => chrome.storage.local.get(['jae_qa_bank'], res => r(res.jae_qa_bank || [])));
+  return new Promise(r => chrome.storage.local.get<{ jae_qa_bank?: Array<{ id: string; question: string; answer: string }> }>(
+    ['jae_qa_bank'], res => r(res.jae_qa_bank || []),
+  ));
 }
 
 function formatQABankForPrompt(qaBank: Array<{ question: string; answer: string }>): string {
@@ -813,6 +820,23 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         () => chrome.runtime.lastError); // suppress error if top frame not ready
       sendResponse({ ok: result.ok, error: result.error });
     });
+    return true;
+  }
+
+  // Relay fill actions from the top frame → EVERY frame in the tab.
+  // chrome.tabs.sendMessage with no frameId option fans out to all frames, which
+  // is the only way to reach an ATS form living in an iframe (MongoDB embeds the
+  // entire Greenhouse application as #grnhse_iframe). Frames that aren't holding a
+  // form drop the message themselves — see isFillableFrame in content.ts.
+  if (
+    request.action === 'jae_fill_broadcast' ||
+    request.action === 'jae_reupload_broadcast' ||
+    request.action === 'jae_refill_broadcast'
+  ) {
+    const tabId = sender.tab?.id;
+    if (!tabId) { sendResponse({ ok: false, error: 'no_tab' }); return; }
+    chrome.tabs.sendMessage(tabId, request, () => chrome.runtime.lastError /* consume per-frame errors */);
+    sendResponse({ ok: true });
     return true;
   }
 

@@ -194,6 +194,18 @@ html, body {
   transition: color 0.15s, border-color 0.15s;
 }
 .tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); }
+/* A new application page was detected while the user was typing elsewhere, so
+   the tab wasn't switched for them — this is how they find out. */
+.tab-btn.has-attention::after {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-left: 6px;
+  vertical-align: 2px;
+  border-radius: 50%;
+  background: var(--accent);
+}
 .tab-btn:hover:not(.active) { color: var(--text); }
 
 .tab-panel { flex: 1; overflow-y: auto; display: flex; flex-direction: column; }
@@ -302,6 +314,78 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+/* ── Multi-page applications ──────────────────────────────────────────────── */
+
+/* New-page banner: the application advanced to a step we haven't filled. Uses
+   the accent colour rather than a status colour — this is an invitation, not a
+   warning. */
+#fill-newpage {
+  margin: 10px 12px 4px;
+  padding: 12px 14px;
+  background: rgba(79, 70, 229, 0.06);
+  border: 1px solid rgba(79, 70, 229, 0.22);
+  border-radius: var(--radius);
+}
+.newpage-eyebrow {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+.newpage-title {
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--text);
+  margin-top: 2px;
+}
+.newpage-sub {
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 10px;
+}
+
+/* Per-step history for a wizard — one compact row per finished step */
+#fill-steps-strip {
+  padding: 0 12px;
+}
+.step-history-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--subtle);
+  margin-bottom: 4px;
+}
+.step-history-name {
+  font-size: 12px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.step-history-count {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--success);
+  flex: none;
+}
+
+/* A fill that never started, or that threw — stated plainly instead of leaving
+   the panel spinning */
+#fill-error {
+  margin: 8px 12px;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--danger);
+  background: rgba(193, 68, 42, 0.06);
+  border: 1px solid rgba(193, 68, 42, 0.18);
+  border-radius: var(--radius-sm);
 }
 
 /* Needs-attention group */
@@ -524,6 +608,12 @@ html, body {
 /* ── Answer versions (original + revisions) ──────────────────── */
 .version-card { margin-bottom: 8px; }
 .version-card:last-child { margin-bottom: 0; }
+.version-card-btns { display: inline-flex; gap: 6px; }
+.result-placement {
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 8px;
+}
 .version-card-head {
   display: flex;
   align-items: center;

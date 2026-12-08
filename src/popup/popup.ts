@@ -308,13 +308,19 @@ async function initPopup() {
     const tabId = await getActiveTabId();
     if (!tabId) { showError('Cannot connect to the page. Try reloading the tab.'); return; }
     const resumeText = formatResumeAsText(resume);
+    // No frameId — deliberately fans out to every frame in the tab. The form is
+    // very often NOT in the main frame: a careers site that embeds its ATS (e.g.
+    // MongoDB's #grnhse_iframe wrapping the whole Greenhouse application) leaves
+    // the main document with nothing fillable in it. Each frame decides whether it
+    // is holding the form; see isFillableFrame in content.ts. jobData still comes
+    // from here because only the main frame can read the posting.
     chrome.tabs.sendMessage(tabId, {
       action: 'fillForm',
       resumeData: resume,
       resume: resumeText,
       jobData: detectedJobData,
       hasDescription: !!(detectedJobData?.description),
-    }, { frameId: 0 }, () => { chrome.runtime.lastError; }); // fire and forget
+    }, () => { chrome.runtime.lastError; }); // fire and forget
     window.close();
   });
 

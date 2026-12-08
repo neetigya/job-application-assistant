@@ -145,6 +145,95 @@ export function hideSidebar(): void {
   }
 }
 
+// ── On-page "new step" prompt ────────────────────────────────────────────────
+// Shown only when the sidebar is closed. A step change is worth surfacing
+// wherever the user is looking, but a panel sliding open on its own while
+// someone is mid-sentence in a text box is not acceptable — so this is a small
+// pill they can act on, ignore, or dismiss.
+//
+// Styles are inline and self-contained: this element is injected into a page we
+// don't control, so it can't rely on a stylesheet, and it hangs off
+// documentElement rather than body so a framework re-rendering the app doesn't
+// take it with it.
+
+const STEP_PROMPT_ID = '__jae-step-prompt';
+const STEP_PROMPT_TIMEOUT_MS = 15000;
+let promptedStepKeys = new Set<string>();
+let stepPromptTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function dismissStepPrompt(): void {
+  document.getElementById(STEP_PROMPT_ID)?.remove();
+  if (stepPromptTimer) { clearTimeout(stepPromptTimer); stepPromptTimer = null; }
+}
+
+function showStepPrompt(stepKey: string, stepLabel: string, needsResumeUpload: boolean): void {
+  if (window !== window.top) return;
+  // One prompt per step. Re-announcing the same page every time the framework
+  // re-renders would be worse than not prompting at all.
+  if (stepKey && promptedStepKeys.has(stepKey)) return;
+  if (stepKey) promptedStepKeys.add(stepKey);
+
+  dismissStepPrompt();
+
+  const box = document.createElement('div');
+  box.id = STEP_PROMPT_ID;
+  box.style.cssText = [
+    'position:fixed', 'right:20px', 'bottom:20px', 'z-index:2147483646',
+    'background:#1f2430', 'color:#f3f4f6',
+    'font:13px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif',
+    'padding:12px 14px', 'border-radius:12px',
+    'box-shadow:0 8px 28px rgba(0,0,0,.32)',
+    'display:flex', 'align-items:center', 'gap:12px',
+    'max-width:360px',
+  ].join(';');
+
+  const text = document.createElement('div');
+  text.style.cssText = 'display:flex;flex-direction:column;gap:2px;min-width:0';
+  const eyebrow = document.createElement('span');
+  eyebrow.textContent = 'New application page';
+  eyebrow.style.cssText = 'font-size:11px;letter-spacing:.04em;text-transform:uppercase;color:#9aa3b2';
+  const title = document.createElement('span');
+  title.textContent = stepLabel;
+  title.style.cssText = 'font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+  text.appendChild(eyebrow);
+  text.appendChild(title);
+
+  const fillBtn = document.createElement('button');
+  fillBtn.type = 'button';
+  fillBtn.textContent = 'Fill this page';
+  fillBtn.style.cssText = [
+    'background:#4f46e5', 'color:#fff', 'border:none', 'cursor:pointer',
+    'padding:7px 12px', 'border-radius:8px', 'font:600 13px/1 inherit',
+    'white-space:nowrap', 'flex:none',
+  ].join(';');
+  fillBtn.addEventListener('click', () => {
+    dismissStepPrompt();
+    showSidebar();
+    // Same rule as the sidebar's own button: re-attach the resume PDF only when
+    // THIS step is asking for one. Workday wants it on My Experience and nowhere
+    // else, and re-attaching on a step that doesn't want it can re-trigger the
+    // site's own resume-parsing autofill over fields we just wrote.
+    requestFill({ attachPdf: needsResumeUpload });
+  });
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.textContent = '✕';
+  closeBtn.setAttribute('aria-label', 'Dismiss');
+  closeBtn.style.cssText = [
+    'background:none', 'border:none', 'color:#9aa3b2', 'cursor:pointer',
+    'font-size:14px', 'line-height:1', 'padding:4px', 'flex:none',
+  ].join(';');
+  closeBtn.addEventListener('click', dismissStepPrompt);
+
+  box.appendChild(text);
+  box.appendChild(fillBtn);
+  box.appendChild(closeBtn);
+  document.documentElement.appendChild(box);
+
+  stepPromptTimer = setTimeout(dismissStepPrompt, STEP_PROMPT_TIMEOUT_MS);
+}
+
 // ── Messaging ─────────────────────────────────────────────────────────────────
 
 export function postToSidebar(action: string, data?: unknown): void {
@@ -161,6 +250,60 @@ function deliverPending(): void {
   for (const m of batch) {
     sidebarIframe?.contentWindow?.postMessage({ type: MSG_DOWN, action: m.action, data: m.data }, '*');
   }
+}
+
+// ── Cross-frame dispatch ──────────────────────────────────────────────────────
+
+// Hands a message to the background script, which re-sends it to every frame of
+// this tab (chrome.tabs.sendMessage with no frameId fans out to all of them).
+// Only CHILD frames need this — see localFill below.
+function broadcastToFrames(msg: Record<string, unknown>): void {
+  chrome.runtime.sendMessage({ ...msg, excludeTop: true }, () => chrome.runtime.lastError /* consume */);
+}
+
+// The fill lives in the same content script bundle as this file, so in the top
+// frame a sidebar click can call it directly instead of going out to the
+// background service worker and back. content.ts registers these at startup.
+//
+// This is not just a shortcut. The relay round-trip is the one link in the chain
+// with no error path: chrome.runtime.sendMessage's callback exists purely to
+// consume lastError, so a service worker that failed to wake, or an extension
+// context invalidated by a reload while the tab stayed open, makes the button do
+// nothing at all with nothing logged. Calling in-process removes that failure
+// mode for the common case where the form is in the top document.
+interface LocalFillHandlers {
+  fill:        (opts: { attachPdf?: boolean; jobData?: any }) => void;
+  reupload:    () => void;
+  refillField: (id: unknown) => void;
+}
+let localHandlers: LocalFillHandlers | null = null;
+
+export function setLocalFillHandlers(handlers: LocalFillHandlers): void {
+  localHandlers = handlers;
+}
+
+// Every path that starts a whole-page fill goes through here — the sidebar's
+// buttons and the on-page step prompt alike — so they cannot drift apart.
+function requestFill(opts: { attachPdf: boolean }): void {
+  const jobData = activeJobData();
+  localHandlers?.fill({ attachPdf: opts.attachPdf, jobData });
+  broadcastToFrames({ action: 'jae_fill_broadcast', attachPdf: opts.attachPdf, jobData });
+}
+
+// The job context a fill should run against. The JD the user explicitly captured
+// into the sidebar wins over whatever we scraped off the page — and it is the only
+// source available at all for a frame that cannot see the posting, which is the
+// normal case for an embedded ATS: the Greenhouse iframe holds the form, while the
+// description sits out in the host page.
+function activeJobData(): { title?: string; company?: string; description?: string } | null {
+  const scraped = jobDataGetter?.() as { title?: string; company?: string; description?: string } | null;
+  const active = activeJdId ? jdHistory.find(e => e.id === activeJdId) : undefined;
+  if (!active && !scraped) return null;
+  return {
+    title:       active?.jobTitle || scraped?.title || '',
+    company:     active?.company  || scraped?.company || '',
+    description: active?.jobDescription || scraped?.description || '',
+  };
 }
 
 // ── Capture actions (top frame only) ─────────────────────────────────────────
@@ -187,7 +330,17 @@ function initListeners(): void {
       const { type } = e.data as { type: string };
       if (type === 'start') {
         showSidebar();
-        postToSidebar('fillStart', {});
+        dismissStepPrompt();
+        postToSidebar('fillStart', e.data);
+      } else if (type === 'step') {
+        // The application moved to a new page. Tell the sidebar either way; if it
+        // isn't on screen the user would otherwise never find out, so an
+        // unobtrusive on-page prompt takes its place.
+        postToSidebar('stepChange', e.data);
+        const d = e.data as { stepKey?: string; stepLabel?: string; alreadyFilled?: boolean; needsResumeUpload?: boolean };
+        if (!sidebarVisible && !d.alreadyFilled) {
+          showStepPrompt(d.stepKey || '', d.stepLabel || 'this page', !!d.needsResumeUpload);
+        }
       } else if (type === 'field' || type === 'ai_thinking' || type === 'pdf' || type === 'field_update') {
         postToSidebar('fillProgress', e.data);
       } else if (type === 'complete') {
@@ -206,16 +359,26 @@ function initListeners(): void {
       return;
     }
     if (action === 'hideSidebar') { hideSidebar(); return; }
+    // Fill / Reupload / Refill all go out to EVERY frame in the tab via the
+    // background relay, not as a window CustomEvent. A CustomEvent cannot cross a
+    // frame boundary, so the old dispatch only ever reached the top document —
+    // which meant an ATS embedded in an iframe (MongoDB's #grnhse_iframe holding
+    // the whole Greenhouse form, for one) was never filled at all. Each frame
+    // decides for itself whether it holds the form; see isFillableFrame in
+    // content.ts. Refill is safe to broadcast because the per-field registry lives
+    // in whichever frame did the filling — other frames simply don't know the id.
     if (action === 'triggerFill') {
-      window.dispatchEvent(new CustomEvent('jae_fill_triggered', { detail: data }));
+      requestFill({ attachPdf: (data as any)?.attachPdf !== false });
       return;
     }
     if (action === 'triggerReupload') {
-      window.dispatchEvent(new CustomEvent('jae_reupload_triggered'));
+      localHandlers?.reupload();
+      broadcastToFrames({ action: 'jae_reupload_broadcast' });
       return;
     }
     if (action === 'refillField') {
-      window.dispatchEvent(new CustomEvent('jae_refill_triggered', { detail: data }));
+      localHandlers?.refillField((data as any)?.id);
+      broadcastToFrames({ action: 'jae_refill_broadcast', id: (data as any)?.id });
       return;
     }
 
